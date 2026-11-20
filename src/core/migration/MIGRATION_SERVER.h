@@ -256,7 +256,7 @@ void maybeStartMigrationFromService() {
 }
 
 void sendMigrationStatus(AsyncWebServerRequest *request) {
-  StaticJsonBuffer<768> jsonBuffer;
+  StaticJsonBuffer<896> jsonBuffer;
   JsonObject &json = jsonBuffer.createObject();
 
   json["needed"] = partitionMigrationNeeded();
@@ -272,6 +272,10 @@ void sendMigrationStatus(AsyncWebServerRequest *request) {
   // Переход невозможен без интернета: образ полной прошивки устройство скачивает само.
   json["wifiConnected"] = (WiFi.status() == WL_CONNECTED);
   json["wifiStatus"] = WIFI_UPDATE_STATUS;
+  // Разрешение сервиса видно только в ответе на проверку обновлений: странице перехода
+  // без этого поля пришлось бы угадывать, выполнено ли условие для кнопки «Начать переход».
+  json["serviceAllowed"] = otaManager.getLastFirmwareInfo().migrationRequired;
+  json["deviceKeySet"] = otaManager.getDeviceKey().length() > 0;
 
   String body = "";
   json.printTo(body);

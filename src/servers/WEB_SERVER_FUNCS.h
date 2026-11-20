@@ -6,12 +6,20 @@
 #include "core/net/MODULE_PAIRING.h"
 #include "core/net/UPDATE_SERVER.h"
 #include "core/migration/MIGRATION_SERVER.h"
+#include "core/migration/MIGRATION_WIZARD.h"
 #include "core/net/TLS_HTTP_ROUTES.h"
 
 void initServerRoutes() {
-  server.on("/", HTTP_GET, [] (AsyncWebServerRequest *request) {
-    request->send(200, "text/plain", FIRMWARE_VERSION);
-  });
+#ifdef DED_CORE_LEGACY_LAYOUT
+  // Прошивка перехода: файловая система ещё заводская, интерфейса V4 в ней нет,
+  // а пройти настройку (домашняя сеть, ключ устройства, разрешение) человеку нужно
+  // сразу после перепрошивки. Поэтому корень отдаёт визард из самого образа.
+  registerMigrationWizardRoute(server);
+#endif
+
+  // В сборке V4 корень не регистрируется здесь: его отдаёт раздача статики
+  // (registerStaticFiles), то есть настоящий интерфейс из LittleFS. Раньше здесь
+  // возвращался номер версии текстом, и по адресу блока нельзя было открыть сам блок.
 
   // /reinit убран: он выставлял INIT_SYSTEM, который никто не читает, и не
   // перезагружал блок. Перезагрузка — GET /core/reboot.
@@ -66,10 +74,71 @@ static bool clientAcceptsGzip(AsyncWebServerRequest *request) {
   return request->header("Accept-Encoding").indexOf("gzip") >= 0;
 }
 
+#ifndef DED_CORE_LEGACY_LAYOUT
+// Фронт может быть ещё не залит: блок только что перешёл на новую разметку, а файловая
+// система у него пустая. Пустой экран или «Not found» в этот момент выглядят как поломка,
+// поэтому корень объясняет, что произошло и где взять интерфейс.
+static const char DED_CORE_NO_INTERFACE_PAGE[] PROGMEM = R"HTML(<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DED CORE — интерфейс не залит</title>
+<style>body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:24px;line-height:1.5}
+h1{font-size:19px;margin:0 0 10px}a{color:#ff8a7a}code{color:#9ad}</style></head>
+<body>
+<h1>Интерфейс ещё не залит</h1>
+<p>Блок работает, но встроенный интерфейс в файловую систему не загружен — так бывает
+сразу после перехода на новую разметку флеша.</p>
+<p>Откройте <a href="/update">страницу обновления</a> и загрузите образ файловой системы
+кнопкой «Обновить файловую систему». Нужен ключ устройства, если блок уже привязан.</p>
+<p>Версия прошивки: <code>%VERSION%</code></p>
+</body></html>)HTML";
+
+// Подстановка версии в PROGMEM-страницу: AsyncWebServer умеет процессор шаблона,
+// поэтому версия не дублируется в двух местах.
+String dedCoreNoInterfacePageProcessor(const String &var) {
+  if (var == "VERSION") {
+    return String(FIRMWARE_VERSION);
+  }
+
+  return String();
+}
+#endif
+
 // Статика регистрируется ПОСЛЕДНЕЙ: обработчики API должны получать свои адреса
 // раньше, а этот забирает всё остальное. Приватные файлы отсекаются раньше — см.
 // registerPrivateFsGuards.
 void registerStaticFiles(AsyncWebServer &srv) {
+#ifndef DED_CORE_LEGACY_LAYOUT
+  // Корень — сам вшитый интерфейс. Отдельный обработчик нужен потому, что общий wildcard
+  // регистрируется по маске /*, а у "/" до него доходило не всегда: браузер по адресу
+  // блока получал номер версии текстом вместо приложения.
+  srv.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!DEVICE_FS.exists("/index.html")) {
+      request->send_P(200, "text/html", DED_CORE_NO_INTERFACE_PAGE,
+                      dedCoreNoInterfacePageProcessor);
+      return;
+    }
+
+    String file = clientAcceptsGzip(request) && DEVICE_FS.exists("/index.html.gz")
+        ? "/index.html.gz"
+        : "/index.html";
+
+    AsyncWebServerResponse *response = request->beginResponse(DEVICE_FS, file, "text/html");
+
+    if (response == nullptr) {
+      request->send(500, "text/plain", "Response failed");
+      return;
+    }
+
+    if (file != "/index.html") {
+      response->addHeader("Content-Encoding", "gzip");
+    }
+
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+  });
+#endif
+
   srv.on("/*", HTTP_GET, [] (AsyncWebServerRequest *request) {
     String path = request->url();
 

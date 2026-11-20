@@ -133,10 +133,17 @@ bool OTAManager::parseFirmwareInfo(const String& json, FirmwareInfo& info) {
     return true;
 }
 
-bool OTAManager::checkForUpdate() {
+bool OTAManager::checkForUpdate(bool force) {
     if (!initialized) {
         Serial.println("OTAManager not initialized");
         return false;
+    }
+
+    // Кнопка «Проверить» на странице перехода не должна ждать часового интервала:
+    // человек только что выдал разрешение и ждёт ответа сразу. Заявку всё равно
+    // выполняет фоновая задача, так что частота ограничена ею.
+    if (force) {
+        lastCheckTime = 0;
     }
     
     if (millis() - lastCheckTime < FIRMWARE_CHECK_INTERVAL && lastCheckTime != 0) {

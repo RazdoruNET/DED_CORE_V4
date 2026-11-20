@@ -126,8 +126,15 @@ bool startDeviceJob(DeviceJobFn job, const char *name, uint32_t stack) {
 // сертификатов нужно заметно больше, чем у задачи AsyncTCP.
 #define DEVICE_JOB_STACK 24576
 
+// Флаг «проверить немедленно» ставит страница перехода (force=1): обычно проверка
+// ждёт часового интервала, а человек, только что выдавший разрешение, ждать не должен.
+static volatile bool otaCheckForce = false;
+
 void otaCheckJob() {
-  otaManager.checkForUpdate();
+  bool force = otaCheckForce;
+  otaCheckForce = false;
+
+  otaManager.checkForUpdate(force);
   Serial.printf("OTA: check finished, updateAvailable=%d\n", otaManager.getLastFirmwareInfo().updateAvailable ? 1 : 0);
 }
 
@@ -740,6 +747,8 @@ server->on("/ota/check", HTTP_GET, [] (AsyncWebServerRequest *request) {
     // Проверка — это рукопожатие TLS: в задаче AsyncTCP его стек и куча не выдержат,
     // а ожидание часов заняло бы здесь до двадцати секунд. Запускаем в своей задаче
     // и отвечаем тем, что уже известно: свежий ответ придёт кадром телеметрии.
+    otaCheckForce = request->hasParam("force") && request->getParam("force")->value() == "1";
+
     if (!startDeviceJob(otaCheckJob, "TaskOtaCheck", DEVICE_JOB_STACK)) {
       request->send(503, "text/plain", "Не хватает памяти на проверку обновлений");
       return;

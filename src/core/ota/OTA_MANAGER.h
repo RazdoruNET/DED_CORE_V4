@@ -56,7 +56,7 @@ private:
 public:
     OTAManager();
     void begin();
-    bool checkForUpdate();
+    bool checkForUpdate(bool force = false);
 
     // Ответил ли сервис: false — запрос не дошёл (сеть, TLS, часы). По этому признаку
     // решаем, запоминать ли время проверки: неудачная попытка не должна откладывать

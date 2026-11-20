@@ -24,7 +24,7 @@ public:
     void handle();
     void setMode(OtaMode m);
     OtaMode getMode();
-    bool checkForUpdate();
+    bool checkForUpdate(bool force = false);
 
     // Ответил ли сервис на последнюю проверку: неудачная попытка не должна откладывать
     // следующую на полчаса.

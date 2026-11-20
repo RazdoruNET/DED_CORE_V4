@@ -55,14 +55,14 @@ bool HybridOTAManager::lastCheckAnswered() {
     return httpOta.lastCheckAnswered();
 }
 
-bool HybridOTAManager::checkForUpdate() {
+bool HybridOTAManager::checkForUpdate(bool force) {
     if (!initialized || mode == OtaMode::OFF) {
         Serial.println("OTA disabled or not initialized");
         return false;
     }
     
     if (mode == OtaMode::AUTO) {
-        return httpOta.checkForUpdate();
+        return httpOta.checkForUpdate(force);
     }
     
     return false;
