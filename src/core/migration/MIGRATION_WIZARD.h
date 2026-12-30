@@ -543,7 +543,12 @@ $('start').onclick = function () {
 
 void registerMigrationWizardRoute(AsyncWebServer &server) {
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", DED_CORE_MIGRATION_WIZARD_PAGE);
+    // Страница вшита в прошивку: после перепрошивки браузер должен брать новую
+    // разметку, а не старую копию из кеша (иначе новых кнопок на странице нет).
+    AsyncWebServerResponse *response =
+        request->beginResponse_P(200, "text/html", DED_CORE_MIGRATION_WIZARD_PAGE);
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
   });
 }
 
