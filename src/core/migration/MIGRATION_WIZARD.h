@@ -46,6 +46,10 @@ animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .scan-state{font-size:12px;color:#aaa;margin-top:8px;min-height:16px}
 .scan-state.ok{color:#5bd66f}.scan-state.bad{color:#ef5b5b}
+.conn-ok{display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+font-size:14px}
+.conn-actions{display:flex;gap:8px;flex-wrap:wrap}
+button.small{margin-top:0;padding:7px 11px;font-size:12px}
 .net{display:block;width:100%;text-align:left;background:#262626;margin-top:6px;font-size:13px;
 padding:9px 11px}
 .hint{font-size:12px;color:#8a8a8a;margin:8px 0 0}
@@ -85,18 +89,27 @@ a{color:#ff8a7a}
 
 <div class="card">
   <h2><span class="num">2</span> Домашняя сеть с интернетом</h2>
-  <p class="hint">Сеть 2,4 ГГц: блок не видит 5 ГГц. После подключения к домашней сети
-  (кнопка «Проверить» или «Обновиться») точка доступа переедет на её канал, и связь
-  с блоком на пару секунд пропадёт — она восстановится сама.</p>
-  <button id="scan" class="ghost">Найти сети</button>
-  <div class="scan-state" id="scan-state"></div>
-  <div id="nets"></div>
-  <label>Имя сети (SSID)</label>
-  <input id="ssid" autocomplete="off" spellcheck="false">
-  <label>Пароль</label>
-  <input id="pass" type="password" autocomplete="off">
-  <button id="check" class="ghost">Проверить подключение к интернету</button>
-  <div class="scan-state" id="check-state"></div>
+  <div id="net-connected" class="conn-ok">
+    <span class="ok">✓ Связь установлена</span>
+    <span class="conn-actions">
+      <button id="net-change" class="ghost small">Изменить</button>
+      <button id="net-forget" class="ghost small">Стереть данные подключения</button>
+    </span>
+  </div>
+  <div id="net-form">
+    <p class="hint">Сеть 2,4 ГГц: блок не видит 5 ГГц. После подключения к домашней сети
+    (кнопка «Проверить» или «Обновиться») точка доступа переедет на её канал, и связь
+    с блоком на пару секунд пропадёт — она восстановится сама.</p>
+    <button id="scan" class="ghost">Найти сети</button>
+    <div class="scan-state" id="scan-state"></div>
+    <div id="nets"></div>
+    <label>Имя сети (SSID)</label>
+    <input id="ssid" autocomplete="off" spellcheck="false">
+    <label>Пароль</label>
+    <input id="pass" type="password" autocomplete="off">
+    <button id="check" class="ghost">Проверить подключение к интернету</button>
+    <div class="scan-state" id="check-state"></div>
+  </div>
 </div>
 
 <div class="card">
@@ -171,6 +184,46 @@ function wifiStatusText(status) {
 
 var checkBusy = false;
 var checkClickedAt = 0;
+var netFormForceOpen = false;
+
+function paintNetConnection(s) {
+  if (!s.wifiConnected) {
+    netFormForceOpen = false;
+  }
+
+  var collapsed = !!s.wifiConnected && !netFormForceOpen;
+  $('net-form').style.display = collapsed ? 'none' : '';
+  $('net-connected').style.display = collapsed ? 'flex' : 'none';
+}
+
+$('net-change').onclick = function () {
+  netFormForceOpen = true;
+  paintNetConnection(lastStatus || {});
+  $('ssid').focus();
+};
+
+$('net-forget').onclick = function () {
+  var btn = this;
+  var changeBtn = $('net-change');
+  btn.disabled = true;
+  changeBtn.disabled = true;
+
+  fetch('/api/migration/wifi/clear', { method: 'POST' }).then(function (r) {
+    return r.text().then(function (t) {
+      if (!r.ok) { throw new Error((t || r.status).toString().slice(0, 300)); }
+      netFormForceOpen = false;
+      $('check-state').textContent = 'Данные подключения стёрты.';
+      $('check-state').className = 'scan-state';
+      pollMigration();
+    });
+  }).catch(function (e) {
+    $('check-state').textContent = 'Ошибка: ' + (e && e.message ? e.message : e);
+    $('check-state').className = 'scan-state bad';
+  }).then(function () {
+    btn.disabled = false;
+    changeBtn.disabled = false;
+  });
+};
 
 function paintNetCheck(s) {
   var btn = $('check');
@@ -301,6 +354,7 @@ function paint(s) {
   if (s.error) { log('mig-log', s.error); }
   else if (s.codeError) { log('mig-log', s.codeError); }
 
+  paintNetConnection(s);
   paintNetCheck(s);
 }
 

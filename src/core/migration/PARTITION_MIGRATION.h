@@ -211,9 +211,24 @@ bool stageBegin(size_t totalSize, String &error) {
   Serial.print(totalSize);
   Serial.println(" bytes to app1");
 
-  if (esp_flash_erase_region(NULL, NEW_APP1_OFFSET, eraseSize) != ESP_OK) {
-    error = "не удалось очистить будущий слот";
-    return false;
+  // Стираем блоками, а не одним куском: драйвер флеша держит кэш выключенным на всё
+  // время одного вызова, а стирание 1.5 МБ занимает секунды. На это время встают оба
+  // ядра и сеть. Между блоками по 64 КБ успевают отработать задачи, сторожевые
+  // таймеры и WiFi, поэтому блок не уходит в перезагрузку посреди стирания.
+  const size_t eraseChunk = 0x10000;
+
+  for (size_t offset = 0; offset < eraseSize; offset += eraseChunk) {
+    size_t chunk = eraseSize - offset;
+    if (chunk > eraseChunk) {
+      chunk = eraseChunk;
+    }
+
+    if (esp_flash_erase_region(NULL, NEW_APP1_OFFSET + offset, chunk) != ESP_OK) {
+      error = "не удалось очистить будущий слот";
+      return false;
+    }
+
+    vTaskDelay(1);
   }
 
   stageWritten = 0;

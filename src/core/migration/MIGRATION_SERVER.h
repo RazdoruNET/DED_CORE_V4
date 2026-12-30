@@ -90,6 +90,22 @@ bool engineIsStopped() {
   return RPM <= 100;
 }
 
+// Последний выполненный шаг перехода храним в NVS. Если блок перезагрузится
+// посреди загрузки, на следующем запросе образа видно, на каком шаге он упал:
+// значение уходит параметром stage= в журнал сервиса (и в лог ниже).
+static String migrationLastStage;
+
+static void setMigrationStage(const char *stage) {
+  if (migrationLastStage == stage) {
+    return;
+  }
+
+  migrationLastStage = stage;
+  preferences.putString("mig_stage", migrationLastStage);
+  Serial.print("Migration: stage ");
+  Serial.println(migrationLastStage);
+}
+
 // Скачиваем образ и укладываем его в будущий слот. Ничего не переключаем —
 // переключение делает отдельный шаг (writePartitionTable + перезагрузка).
 void migrationDownloadAndStage(const String &url, const String &expectedMd5,
@@ -111,6 +127,16 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
     migrationError = "сервис вернул недопустимый адрес прошивки";
     return;
   }
+
+  // Шаг, на котором блок остановился в прошлый раз, виден в журнале сервиса:
+  // параметр extra query игнорируется API, зато остаётся в логах шлюза.
+  String previousStage = preferences.getString("mig_stage", "");
+  if (previousStage.length() > 0) {
+    downloadUrl += downloadUrl.indexOf('?') >= 0 ? '&' : '?';
+    downloadUrl += "stage=" + previousStage;
+  }
+
+  setMigrationStage("get");
 
   migrationStep = "Проверяем наличие прошивки";
   Serial.print("Migration: downloading ");
@@ -151,12 +177,14 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
     return;
   }
 
+  setMigrationStage("erase");
   migrationStep = "Готовим слот";
   if (!stageBegin(total, migrationError)) {
     http.end();
     return;
   }
 
+  setMigrationStage("download");
   migrationStep = "Загружаем прошивку";
   WiFiClient *stream = http.getStreamPtr();
   uint8_t buffer[MIGRATION_CHUNK];
@@ -195,16 +223,19 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
 
   http.end();
 
+  setMigrationStage("verify");
   migrationStep = "Проверяем образ";
   if (!stageFinish(expectedMd5, expectedSha256, migrationError)) {
     return;
   }
 
+  setMigrationStage("table");
   migrationStep = "Записываем новую разметку";
   if (!writePartitionTable(migrationError)) {
     return;
   }
 
+  setMigrationStage("reboot");
   migrationStep = "Перезагружаемся";
   Serial.println("Migration: rebooting to apply the new layout");
   delay(500);
@@ -819,6 +850,38 @@ void registerMigrationRoutes(AsyncWebServer *server) {
 
       request->send(202, "application/json", "{\"started\":true}");
     });
+
+  // Кнопка «Стереть данные подключения»: убирает сохранённые SSID и пароль
+  // домашней сети и отключает станцию. Ключ устройства и правила перехода не трогаем.
+  server->on("/api/migration/wifi/clear", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!migrationRedeemAllowed(request)) {
+      request->send(403, "text/plain", "Нужен доступ из сети блока или ключ устройства");
+      return;
+    }
+
+    if (migrationInProgress() || otaManager.isUpdating()) {
+      request->send(409, "text/plain", "Проверка, переход или обновление уже выполняются");
+      return;
+    }
+
+    WIFI_UPDATE_SSID = "";
+    WIFI_UPDATE_PASSWORD = "";
+    WIFI_AUTO_UPDATE_ENABLED = false;
+    WIFI_LAST_ATTEMPT_TIME = 0;
+    WIFI_UPDATE_STATUS = "idle";
+
+    preferences.putString("wifi_ssid", "");
+    preferences.putString("wifi_pass", "");
+    preferences.putBool("wifi_auto", false);
+
+    WiFi.disconnect(false);
+
+    netCheckStage = "";
+    netCheckError = "";
+    netCheckOk = false;
+
+    request->send(200, "application/json", "{\"cleared\":true}");
+  });
 
   server->on("/api/migrate", HTTP_POST, [](AsyncWebServerRequest *request) {}, nullptr,
     [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
