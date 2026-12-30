@@ -39,6 +39,12 @@ button{margin-top:10px;background:#c8102e;color:#fff;border:0;border-radius:8px;
 font-size:14px;cursor:pointer}
 button.ghost{background:#333}
 button:disabled{opacity:.45;cursor:default}
+button.is-busy{position:relative;padding-left:38px}
+button.is-busy:before{content:"";position:absolute;left:14px;top:50%;width:14px;height:14px;
+margin-top:-7px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;
+animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.scan-state{font-size:12px;color:#aaa;margin-top:8px;min-height:16px}
 .net{display:block;width:100%;text-align:left;background:#262626;margin-top:6px;font-size:13px;
 padding:9px 11px}
 .hint{font-size:12px;color:#8a8a8a;margin:8px 0 0}
@@ -77,6 +83,7 @@ a{color:#ff8a7a}
   подключится к ней сам; точка доступа переедет на канал домашней сети, и этот компьютер
   отвалится от блока — это нормально.</p>
   <button id="scan" class="ghost">Найти сети</button>
+  <div class="scan-state" id="scan-state"></div>
   <div id="nets"></div>
   <label>Имя сети (SSID)</label>
   <input id="ssid" autocomplete="off" spellcheck="false">
@@ -219,25 +226,43 @@ function refreshStatus() {
   });
 }
 
+var scanBusy = false;
+
 $('scan').onclick = function () {
+  if (scanBusy) { return; }
+
+  scanBusy = true;
   var btn = this;
   btn.disabled = true;
-  log('mig-log', 'Ищем сети…');
-  get('/wifi/scan').then(function (t) {
-    var list = JSON.parse(t).networks || [];
-    $('nets').textContent = '';
-    list.sort(function (a, b) { return b.rssi - a.rssi; }).forEach(function (n) {
-      var b = document.createElement('button');
-      b.className = 'net';
-      b.textContent = n.ssid + '  ·  ' + n.rssi + ' дБм' + (n.secure ? '  ·  ' + n.channel : '  ·  открытая');
-      b.onclick = function () { $('ssid').value = n.ssid; $('pass').focus(); };
-      $('nets').appendChild(b);
+  btn.classList.add('is-busy');
+  btn.textContent = 'Сканируем…';
+  $('nets').textContent = '';
+  $('scan-state').textContent = 'Ищем сети вокруг блока…';
+
+  // Даём браузеру показать «Сканируем…» до длинного запроса к блоку.
+  setTimeout(function () {
+    get('/wifi/scan').then(function (t) {
+      var list = JSON.parse(t).networks || [];
+      $('nets').textContent = '';
+      list.sort(function (a, b) { return b.rssi - a.rssi; }).forEach(function (n) {
+        var b = document.createElement('button');
+        b.className = 'net';
+        b.textContent = n.ssid + '  ·  ' + n.rssi + ' дБм' + (n.secure ? '  ·  ' + n.channel : '  ·  открытая');
+        b.onclick = function () { $('ssid').value = n.ssid; $('pass').focus(); };
+        $('nets').appendChild(b);
+      });
+      $('scan-state').textContent = list.length
+        ? 'Найдено сетей: ' + list.length + '. Выберите нужную.'
+        : 'Сетей не видно — введите имя вручную.';
+    }).catch(function (e) {
+      $('scan-state').textContent = 'Ошибка: ' + (e && e.message ? e.message : e);
+    }).then(function () {
+      scanBusy = false;
+      btn.disabled = false;
+      btn.classList.remove('is-busy');
+      btn.textContent = 'Найти сети';
     });
-  }).catch(function (e) {
-    fail('mig-log', e);
-  }).then(function () {
-    btn.disabled = false;
-  });
+  }, 30);
 };
 
 $('start').onclick = function () {
