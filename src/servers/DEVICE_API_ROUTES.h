@@ -153,6 +153,46 @@ void otaUpdateJob() {
     return; \
   }
 
+// --- Сканирование сетей для визарда перехода --------------------------------
+//
+// Блокирующий WiFi.scanNetworks() в задаче AsyncTCP держал её несколько секунд:
+// сторожевой таймер задачи (AsyncTCP добавляет её в TWDT на время обработчика)
+// мог перезагрузить блок прямо посреди запроса — браузер показывал «Failed to fetch».
+// Поэтому визард запускает скан параметром ?start=1 и опрашивает готовность ?poll=1:
+// обработчик отвечает сразу, а результат забирается следующим запросом. На время
+// скана точка доступа меняет канал, связь с браузером на пару секунд пропадает —
+// страница повторяет опрос, пока он не восстановится.
+// Прежний вызов без параметров (вшитый интерфейс) получает список сетей сразу.
+
+static bool wifiScanPending = false;
+static unsigned long wifiScanStartedAt = 0;
+static String wifiScanShortCache;
+static unsigned long wifiScanShortCacheAt = 0;
+
+String wifiScanNetworksJson(int n) {
+  String resp = "{";
+  resp += "\"networks\": [";
+  for (int i = 0; i < n; ++i) {
+    resp += "{";
+    resp += "\"ssid\":\"" + jsonEscape(WiFi.SSID(i)) + "\",";
+    resp += "\"rssi\":" + String(WiFi.RSSI(i)) + ",";
+    resp += "\"secure\":" + String(WiFi.encryptionType(i) != WIFI_AUTH_OPEN ? "true" : "false") + ",";
+    resp += "\"channel\":" + String(WiFi.channel(i));
+    resp += "}";
+    if (i < n-1) resp += ",";
+  }
+  resp += "]}";
+  return resp;
+}
+
+bool startAsyncWifiScan() {
+  wifiScanPending = (WiFi.scanNetworks(true, false, false, 300) == WIFI_SCAN_RUNNING);
+  if (wifiScanPending) {
+    wifiScanStartedAt = millis();
+  }
+  return wifiScanPending;
+}
+
 /// Регистрирует API устройства на переданном сервере (обычный HTTP-сервер, порт 80).
 void registerDeviceApiRoutes(AsyncWebServer *server) {
 server->on("/card", HTTP_GET, [] (AsyncWebServerRequest *request) 
@@ -543,24 +583,77 @@ server->on("/device/config", HTTP_GET, [] (AsyncWebServerRequest *request) {
   });
 
 server->on("/wifi/scan", HTTP_GET, [] (AsyncWebServerRequest *request) {
-    int n = WiFi.scanNetworks();
-    String resp = "{";
-    resp += "\"networks\": [";
-    for (int i = 0; i < n; ++i) {
-      resp += "{";
-      resp += "\"ssid\":\"" + jsonEscape(WiFi.SSID(i)) + "\",";
-      resp += "\"rssi\":" + String(WiFi.RSSI(i)) + ",";
-      resp += "\"secure\":" + String(WiFi.encryptionType(i) != WIFI_AUTH_OPEN ? "true" : "false") + ",";
-      resp += "\"channel\":" + String(WiFi.channel(i));
-      resp += "}";
-      if (i < n-1) resp += ",";
-    }
-    resp += "]}";
+    if (!request->hasParam("start") && !request->hasParam("poll")) {
+      int n = WiFi.scanNetworks();
+      String resp = wifiScanNetworksJson(n > 0 ? n : 0);
 
-    // Список сетей держит память в драйвере: без scanDelete он остаётся до
-    // следующего сканирования и отнимает кусок кучи у TLS.
+      // Список сетей держит память в драйвере: без scanDelete он остаётся до
+      // следующего сканирования и отнимает кусок кучи у TLS.
+      WiFi.scanDelete();
+      request->send(200, "application/json", resp);
+      return;
+    }
+
+    if (request->hasParam("start")) {
+      wifiScanShortCache = "";
+      wifiScanShortCacheAt = 0;
+
+      if (!wifiScanPending && !startAsyncWifiScan()) {
+        request->send(200, "application/json",
+          "{\"scanning\":false,\"networks\":[],\"error\":\"не удалось запустить сканирование\"}");
+        return;
+      }
+
+      request->send(200, "application/json", "{\"scanning\":true}");
+      return;
+    }
+
+    unsigned long now = millis();
+
+    if (!wifiScanPending) {
+      if (wifiScanShortCache.length() > 0 && now - wifiScanShortCacheAt < 60000) {
+        request->send(200, "application/json", wifiScanShortCache);
+        return;
+      }
+
+      if (!startAsyncWifiScan()) {
+        request->send(200, "application/json",
+          "{\"scanning\":false,\"networks\":[],\"error\":\"не удалось запустить сканирование\"}");
+        return;
+      }
+
+      request->send(200, "application/json", "{\"scanning\":true}");
+      return;
+    }
+
+    int16_t n = WiFi.scanComplete();
+
+    if (n == WIFI_SCAN_RUNNING) {
+      if (now - wifiScanStartedAt > 15000) {
+        WiFi.scanDelete();
+        wifiScanPending = false;
+        request->send(200, "application/json",
+          "{\"scanning\":false,\"networks\":[],\"error\":\"сканирование не завершилось\"}");
+        return;
+      }
+
+      request->send(200, "application/json", "{\"scanning\":true}");
+      return;
+    }
+
+    wifiScanPending = false;
+
+    if (n < 0) {
+      WiFi.scanDelete();
+      request->send(200, "application/json",
+        "{\"scanning\":false,\"networks\":[],\"error\":\"не удалось просканировать сети\"}");
+      return;
+    }
+
+    wifiScanShortCache = wifiScanNetworksJson(n);
+    wifiScanShortCacheAt = millis();
     WiFi.scanDelete();
-    request->send(200, "application/json", resp);
+    request->send(200, "application/json", wifiScanShortCache);
   });
 
 server->on("/wifi/connect", HTTP_GET, [] (AsyncWebServerRequest *request) {

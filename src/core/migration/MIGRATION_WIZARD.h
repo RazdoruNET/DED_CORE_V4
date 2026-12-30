@@ -211,9 +211,9 @@ function paint(s) {
 function pollMigration() {
   return get('/api/migration').then(function (t) {
     paint(JSON.parse(t));
-  }).catch(function (e) {
-    $('s-state').textContent = 'состояние недоступно';
-    $('s-step').textContent = e.message || 'ошибка';
+  }).catch(function () {
+    $('s-state').textContent = 'нет связи';
+    $('s-step').textContent = 'Блок не отвечает — проверьте подключение к его точке доступа.';
   });
 }
 
@@ -228,6 +228,23 @@ function refreshStatus() {
 
 var scanBusy = false;
 
+function renderNetworks(list) {
+  list = (list || []).slice().sort(function (a, b) { return b.rssi - a.rssi; });
+  $('nets').textContent = '';
+
+  list.forEach(function (n) {
+    var b = document.createElement('button');
+    b.className = 'net';
+    b.textContent = n.ssid + '  ·  ' + n.rssi + ' дБм' + (n.secure ? '  ·  ' + n.channel : '  ·  открытая');
+    b.onclick = function () { $('ssid').value = n.ssid; $('pass').focus(); };
+    $('nets').appendChild(b);
+  });
+
+  $('scan-state').textContent = list.length
+    ? 'Найдено сетей: ' + list.length + '. Выберите нужную.'
+    : 'Сетей не видно — введите имя вручную.';
+}
+
 $('scan').onclick = function () {
   if (scanBusy) { return; }
 
@@ -237,31 +254,56 @@ $('scan').onclick = function () {
   btn.classList.add('is-busy');
   btn.textContent = 'Сканируем…';
   $('nets').textContent = '';
-  $('scan-state').textContent = 'Ищем сети вокруг блока…';
+  $('scan-state').textContent = 'Ищем сети вокруг блока. Точка доступа на пару секунд переключит канал, и связь может пропасть — она восстановится сама.';
 
-  // Даём браузеру показать «Сканируем…» до длинного запроса к блоку.
-  setTimeout(function () {
-    get('/wifi/scan').then(function (t) {
-      var list = JSON.parse(t).networks || [];
-      $('nets').textContent = '';
-      list.sort(function (a, b) { return b.rssi - a.rssi; }).forEach(function (n) {
-        var b = document.createElement('button');
-        b.className = 'net';
-        b.textContent = n.ssid + '  ·  ' + n.rssi + ' дБм' + (n.secure ? '  ·  ' + n.channel : '  ·  открытая');
-        b.onclick = function () { $('ssid').value = n.ssid; $('pass').focus(); };
-        $('nets').appendChild(b);
-      });
-      $('scan-state').textContent = list.length
-        ? 'Найдено сетей: ' + list.length + '. Выберите нужную.'
-        : 'Сетей не видно — введите имя вручную.';
-    }).catch(function (e) {
-      $('scan-state').textContent = 'Ошибка: ' + (e && e.message ? e.message : e);
-    }).then(function () {
-      scanBusy = false;
-      btn.disabled = false;
-      btn.classList.remove('is-busy');
-      btn.textContent = 'Найти сети';
+  var deadline = Date.now() + 60000;
+  var lostLink = false;
+
+  function done() {
+    scanBusy = false;
+    btn.disabled = false;
+    btn.classList.remove('is-busy');
+    btn.textContent = 'Найти сети';
+  }
+
+  function failed(message) {
+    $('scan-state').textContent = 'Ошибка: ' + message + ' Введите имя сети вручную.';
+    done();
+  }
+
+  function poll() {
+    if (Date.now() > deadline) { failed('список сетей не пришёл'); return; }
+
+    get('/wifi/scan?poll=1').then(function (t) {
+      var d = JSON.parse(t);
+
+      if (d.scanning) {
+        if (lostLink) {
+          lostLink = false;
+          $('scan-state').textContent = 'Связь восстановлена, ждём результат сканирования…';
+        }
+        setTimeout(poll, 1200);
+        return;
+      }
+
+      if (d.error) { failed(d.error); return; }
+
+      renderNetworks(d.networks);
+      done();
+    }).catch(function () {
+      // На время скана точка доступа меняет канал — браузер на несколько секунд
+      // теряет с ней связь. Это нормально: ждём переподключения и спрашиваем снова.
+      lostLink = true;
+      $('scan-state').textContent = 'Ждём, пока устройство снова подключится к точке доступа блока…';
+      setTimeout(poll, 1500);
     });
+  }
+
+  // Ответ на запуск может не дойти из-за смены канала — результат всё равно
+  // заберём опросом.
+  setTimeout(function () {
+    get('/wifi/scan?start=1').catch(function () {});
+    setTimeout(poll, 800);
   }, 30);
 };
 
