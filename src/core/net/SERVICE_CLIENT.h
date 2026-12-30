@@ -30,17 +30,20 @@ inline bool serviceEnsureTime(unsigned long timeoutMs = 20000) {
     return true;
   }
 
-  static bool configured = false;
+  // SNTP запускается ещё до подключения к домашней сети и после неудачных попыток
+  // уходит в долгую паузу повторов (до нескольких минут). Если просто ждать таймер,
+  // сверив часы сразу после появления Wi-Fi, можно не дождаться их за отведённые
+  // секунды. Поэтому перезапускаем SNTP при каждом обращении и раз в пять секунд
+  // ожидания: запрос уходит сразу, как только сеть и DNS уже работают.
+  unsigned long started = millis();
+  unsigned long lastKick = 0;
 
-  if (!configured) {
-    configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
-    configured = true;
-    Serial.println("Service: NTP time requested");
-  }
+  while (millis() - started < timeoutMs) {
+    if (lastKick == 0 || millis() - lastKick >= 5000) {
+      configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+      lastKick = millis();
+    }
 
-  unsigned long start = millis();
-
-  while (millis() - start < timeoutMs) {
     if (time(nullptr) >= (time_t)SERVICE_MIN_VALID_TIME) {
       Serial.println("Service: clock is set");
       return true;

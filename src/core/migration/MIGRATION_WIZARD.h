@@ -45,6 +45,7 @@ margin-top:-7px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;bor
 animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .scan-state{font-size:12px;color:#aaa;margin-top:8px;min-height:16px}
+.scan-state.ok{color:#5bd66f}.scan-state.bad{color:#ef5b5b}
 .net{display:block;width:100%;text-align:left;background:#262626;margin-top:6px;font-size:13px;
 padding:9px 11px}
 .hint{font-size:12px;color:#8a8a8a;margin:8px 0 0}
@@ -79,9 +80,9 @@ a{color:#ff8a7a}
 
 <div class="card">
   <h2><span class="num">2</span> Домашняя сеть с интернетом</h2>
-  <p class="hint">Сеть 2,4 ГГц: блок не видит 5 ГГц. После нажатия «Обновиться» блок
-  подключится к ней сам; точка доступа переедет на канал домашней сети, и этот компьютер
-  отвалится от блока — это нормально.</p>
+  <p class="hint">Сеть 2,4 ГГц: блок не видит 5 ГГц. После подключения к домашней сети
+  (кнопка «Проверить» или «Обновиться») точка доступа переедет на её канал, и связь
+  с блоком на пару секунд пропадёт — она восстановится сама.</p>
   <button id="scan" class="ghost">Найти сети</button>
   <div class="scan-state" id="scan-state"></div>
   <div id="nets"></div>
@@ -89,6 +90,8 @@ a{color:#ff8a7a}
   <input id="ssid" autocomplete="off" spellcheck="false">
   <label>Пароль</label>
   <input id="pass" type="password" autocomplete="off">
+  <button id="check" class="ghost">Проверить подключение к интернету</button>
+  <div class="scan-state" id="check-state"></div>
 </div>
 
 <div class="card">
@@ -114,6 +117,9 @@ a{color:#ff8a7a}
 <script>
 var $ = function (id) { return document.getElementById(id); };
 
+var startBusy = false;
+var startClickedAt = 0;
+
 function log(id, text) { $(id).textContent = text; }
 
 function fail(id, err) {
@@ -137,13 +143,64 @@ function post(url, body) {
   });
 }
 
+// Смена канала точки доступа на время подключения к домашней сети обрывает связь
+// с браузером: браузеры сообщают об этом по-разному, и это не ошибка действия.
+function isNetworkError(message) {
+  return /Failed to fetch|Load failed|NetworkError|Network request failed/i.test(message || '');
+}
+
+function wifiStatusText(status) {
+  if (status === 'network_not_found') { return 'сеть не найдена'; }
+  if (status === 'connect_failed') { return 'сеть отклонила пароль'; }
+  if (status === 'connecting') { return 'подключаемся'; }
+  return status || '—';
+}
+
+var checkBusy = false;
+var checkClickedAt = 0;
+
+function paintNetCheck(s) {
+  var btn = $('check');
+
+  if (s.netCheckRunning) {
+    checkBusy = false;
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    btn.textContent = 'Проверяем…';
+    $('check-state').textContent = s.netCheckStage || 'Проверяем подключение…';
+    $('check-state').className = 'scan-state dim';
+    return;
+  }
+
+  if (checkBusy && !s.netCheckOk && !s.netCheckError && Date.now() - checkClickedAt < 5000) {
+    // Запрос на проверку ещё в пути, а опрос успел вернуть прежнее состояние.
+    return;
+  }
+
+  checkBusy = false;
+  btn.disabled = false;
+  btn.classList.remove('is-busy');
+  btn.textContent = 'Проверить подключение к интернету';
+
+  if (s.netCheckError) {
+    $('check-state').textContent = 'Ошибка: ' + s.netCheckError;
+    $('check-state').className = 'scan-state bad';
+  } else if (s.netCheckOk) {
+    $('check-state').textContent = 'Интернет есть: ' + (s.netCheckStage || 'сервис отвечает');
+    $('check-state').className = 'scan-state ok';
+  } else {
+    $('check-state').textContent = '';
+    $('check-state').className = 'scan-state';
+  }
+}
+
 function paint(s) {
   $('s-fw').textContent = s.firmware || '—';
   $('s-layout').textContent = Math.round((s.appSlotSize || 0) / 1024) + ' КБ → ' +
                               Math.round((s.newAppSlotSize || 0) / 1024) + ' КБ';
   $('s-layout').className = s.needed ? 'bad' : 'ok';
 
-  $('s-wifi').textContent = s.wifiConnected ? 'есть' : ('нет (' + (s.wifiStatus || '—') + ')');
+  $('s-wifi').textContent = s.wifiConnected ? 'есть' : ('нет (' + wifiStatusText(s.wifiStatus) + ')');
   $('s-wifi').className = s.wifiConnected ? 'ok' : 'bad';
 
   var codeText = 'ожидает';
@@ -185,8 +242,14 @@ function paint(s) {
 
   $('s-bar').style.width = (!s.needed ? 100 : pct) + '%';
 
+  if (startBusy && (s.running || s.redeeming || s.codeAccepted || s.codeError)) {
+    startBusy = false;
+  } else if (startBusy && Date.now() - startClickedAt > 5000) {
+    startBusy = false;
+  }
+
   var busy = s.running || s.redeeming || s.codeAccepted;
-  $('start').disabled = !s.needed || busy || s.rpm > 100;
+  $('start').disabled = !s.needed || busy || s.rpm > 100 || startBusy;
 
   if (!s.needed) {
     $('start-why').textContent = 'Переход уже выполнен.';
@@ -206,6 +269,8 @@ function paint(s) {
 
   if (s.error) { log('mig-log', s.error); }
   else if (s.codeError) { log('mig-log', s.codeError); }
+
+  paintNetCheck(s);
 }
 
 function pollMigration() {
@@ -307,6 +372,44 @@ $('scan').onclick = function () {
   }, 30);
 };
 
+$('check').onclick = function () {
+  var ssid = $('ssid').value.trim();
+
+  if (!ssid) {
+    $('check-state').textContent = 'Сначала укажите имя домашней сети Wi-Fi.';
+    $('check-state').className = 'scan-state bad';
+    return;
+  }
+
+  var btn = this;
+  checkBusy = true;
+  checkClickedAt = Date.now();
+  btn.disabled = true;
+  btn.classList.add('is-busy');
+  btn.textContent = 'Проверяем…';
+  $('check-state').textContent = 'Подключаемся к сети и проверяем интернет. Точка доступа на пару секунд переключит канал — связь восстановится сама.';
+  $('check-state').className = 'scan-state dim';
+
+  post('/api/migration/check', { ssid: ssid, pass: $('pass').value }).then(function () {
+    setTimeout(pollMigration, 800);
+  }).catch(function (e) {
+    var msg = e && e.message ? e.message : String(e);
+
+    // Обрыв связи из-за смены канала — не ошибка: итог придёт опросом состояния.
+    if (isNetworkError(msg)) {
+      setTimeout(pollMigration, 1200);
+      return;
+    }
+
+    checkBusy = false;
+    $('check-state').textContent = 'Ошибка: ' + msg;
+    $('check-state').className = 'scan-state bad';
+    btn.disabled = false;
+    btn.classList.remove('is-busy');
+    btn.textContent = 'Проверить подключение к интернету';
+  });
+};
+
 $('start').onclick = function () {
   var ssid = $('ssid').value.trim();
   var code = $('code').value.trim();
@@ -315,13 +418,27 @@ $('start').onclick = function () {
   if (code.length < 6) { log('mig-log', 'Введите одноразовый код от мастера.'); return; }
 
   var btn = this;
+  startBusy = true;
+  startClickedAt = Date.now();
   btn.disabled = true;
   log('mig-log', 'Сохраняем сеть и передаём код сервису…');
 
   post('/api/migration/redeem', { ssid: ssid, pass: $('pass').value, code: code }).then(function () {
+    startBusy = false;
     log('mig-log', 'Код отправлен. Блок подключается к сети и начинает переход — не отключайте питание.');
     setTimeout(pollMigration, 1500);
   }).catch(function (e) {
+    var msg = e && e.message ? e.message : String(e);
+
+    // Ответ мог не дойти из-за смены канала точки доступа: это не отказ,
+    // состояние проверки придёт следующим опросом.
+    if (isNetworkError(msg)) {
+      log('mig-log', 'Связь с блоком прервалась из-за переключения точки доступа — ждём восстановления…');
+      setTimeout(pollMigration, 2000);
+      return;
+    }
+
+    startBusy = false;
     fail('mig-log', e);
     btn.disabled = false;
   });

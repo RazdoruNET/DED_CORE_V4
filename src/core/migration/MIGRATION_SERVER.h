@@ -41,8 +41,39 @@ static volatile bool migrationCodeAccepted = false;
 static String migrationCodeError;
 static String pendingMigrationCode;
 
+// Проверка подключения к интернету из визарда: тот же путь, что у перехода, но без
+// кода и перепрошивки — подключаемся к домашней сети, сверяем часы и стучимся в сервис.
+static volatile bool netCheckRunning = false;
+static volatile bool netCheckOk = false;
+static String netCheckStage;
+static String netCheckError;
+
 bool migrationInProgress() {
-  return migrationRunning || migrationRedeemRunning;
+  return migrationRunning || migrationRedeemRunning || netCheckRunning;
+}
+
+// Понятная причина, по которой не вышло подключиться к домашней сети.
+String wifiConnectFailureText() {
+  if (WIFI_UPDATE_STATUS == "network_not_found") {
+    return "сеть не найдена рядом с блоком (нужна сеть 2,4 ГГц)";
+  }
+
+  if (WIFI_UPDATE_STATUS == "connect_failed") {
+    return "сеть отклонила подключение — проверьте пароль";
+  }
+
+  return "сеть не ответила за 15 секунд";
+}
+
+// Текст транспортной ошибки HTTPClient (отрицательный код: не соединился, таймаут TLS).
+String httpTransportErrorText(int code) {
+  String text = HTTPClient::errorToString(code);
+
+  if (text.length() == 0) {
+    text = String(code);
+  }
+
+  return text;
 }
 
 bool engineIsStopped() {
@@ -171,7 +202,12 @@ void migrationTask(void *parameter) {
   size_t expectedSize = (size_t)target[3].toInt();
   delete[] target;
 
+  // Задача работает на ядре 1, а рукопожатие TLS и проверка подписи сертификата
+  // считают криптографию несколько секунд подряд, не уступая процессор: сторожевой
+  // таймер ядра принимает это за зависание. На время загрузки снимаем его с дежурства.
+  disableCore1WDT();
   migrationDownloadAndStage(url, expectedMd5, expectedSha256, expectedSize);
+  enableCore1WDT();
 
   // Сюда доходим только при ошибке: при успехе устройство уже перезагружается.
   Serial.print("Migration failed: ");
@@ -208,7 +244,9 @@ bool startMigration(const String &url, const String &md5, const String &sha256, 
   argument[2] = sha256;
   argument[3] = String((unsigned long)size);
 
-  if (xTaskCreatePinnedToCore(migrationTask, "migration", 10240, argument, 1,
+  // Стек как у задачи обновлений: рукопожатию TLS и разбору сертификатов нужно
+  // заметно больше, чем обычной задаче; с 10 КБ загрузка падала на переполнении стека.
+  if (xTaskCreatePinnedToCore(migrationTask, "migration", DEVICE_JOB_STACK, argument, 1,
                               &migrationTaskHandle, 1) != pdPASS) {
     delete[] argument;
     migrationRunning = false;
@@ -294,14 +332,14 @@ void migrationRedeemTaskBody(const String &code) {
   }
 
   if (WiFi.status() != WL_CONNECTED) {
-    migrationRedeemFail("не удалось подключиться к домашней сети");
+    migrationRedeemFail("не удалось подключиться к домашней сети: " + wifiConnectFailureText());
     return;
   }
 
   WiFiClientSecure client;
 
   if (!serviceClientSetup(client)) {
-    migrationRedeemFail("нет часов для проверки сертификата сервиса");
+    migrationRedeemFail("не удалось сверить часы через интернет (NTP) — проверьте выход в интернет");
     return;
   }
 
@@ -330,9 +368,18 @@ void migrationRedeemTaskBody(const String &code) {
   http.addHeader("X-Migration-Code", code);
   http.setTimeout(OTA_TIMEOUT);
 
+  // Задача работает на ядре 0: рукопожатие TLS не уступает процессор несколько секунд,
+  // и без снятия сторожевого таймера блок перезагружался прямо посреди проверки кода.
+  disableCore0WDT();
   int httpCode = http.GET();
   String payload = http.getString();
+  enableCore0WDT();
   http.end();
+
+  if (httpCode <= 0) {
+    migrationRedeemFail("сервис недоступен: " + httpTransportErrorText(httpCode));
+    return;
+  }
 
   if (httpCode != HTTP_CODE_OK) {
     DynamicJsonBuffer errorBuffer;
@@ -390,8 +437,88 @@ void migrationRedeemJob() {
   migrationRedeemTaskBody(code);
 }
 
+static void netCheckFail(const String &message) {
+  netCheckError = message;
+  netCheckStage = "";
+  netCheckRunning = false;
+  Serial.print("Migration: internet check failed: ");
+  Serial.println(message);
+}
+
+// Проверка подключения к интернету из визарда: подключаемся к домашней сети,
+// сверяем часы и убеждаемся, что сервис отвечает по HTTPS. Код мастера не нужен:
+// запрос без него сервис отклоняет (400), но сам ответ доказывает, что сеть, DNS,
+// часы и проверка сертификата работают.
+void migrationNetCheckTaskBody() {
+  // Ответ на POST /api/migration/check должен уйти в браузер до переключения канала.
+  vTaskDelay(500 / portTICK_PERIOD_MS);
+
+  if (WIFI_UPDATE_SSID.length() == 0) {
+    netCheckFail("не указана домашняя сеть Wi-Fi");
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED || WiFi.SSID() != WIFI_UPDATE_SSID) {
+    netCheckStage = "Подключаемся к домашней сети";
+    WIFI_LAST_ATTEMPT_TIME = 0;
+    connectToConfiguredWifi();
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    netCheckFail("не удалось подключиться к домашней сети: " + wifiConnectFailureText());
+    return;
+  }
+
+  netCheckStage = "Сеть найдена, сверяем часы";
+
+  WiFiClientSecure client;
+
+  if (!serviceClientSetup(client)) {
+    netCheckFail("не удалось сверить часы через интернет (NTP) — проверьте выход в интернет");
+    return;
+  }
+
+  netCheckStage = "Проверяем связь с сервисом";
+
+  HTTPClient http;
+  String url = String(SERVICE_BASE_URL) + "/device/migration-code";
+
+  if (!http.begin(client, url)) {
+    netCheckFail("не удалось подготовить запрос к сервису");
+    return;
+  }
+
+  http.setTimeout(OTA_TIMEOUT);
+
+  disableCore0WDT();
+  int httpCode = http.GET();
+  enableCore0WDT();
+  http.end();
+
+  if (httpCode <= 0) {
+    netCheckFail("сервис недоступен: " + httpTransportErrorText(httpCode));
+    return;
+  }
+
+  // Без кода мастера сервис отвечает 400 — для проверки годится любой ответ,
+  // кроме серверной ошибки: он доказывает, что HTTPS-соединение состоялось.
+  if (httpCode >= 500) {
+    netCheckFail("сервис ответил ошибкой (код " + String(httpCode) + ")");
+    return;
+  }
+
+  netCheckStage = "сервис отвечает, интернет работает";
+  netCheckOk = true;
+  netCheckRunning = false;
+  Serial.println("Migration: internet check passed");
+}
+
+void migrationNetCheckJob() {
+  migrationNetCheckTaskBody();
+}
+
 void sendMigrationStatus(AsyncWebServerRequest *request) {
-  StaticJsonBuffer<1280> jsonBuffer;
+  StaticJsonBuffer<2048> jsonBuffer;
   JsonObject &json = jsonBuffer.createObject();
 
   json["needed"] = partitionMigrationNeeded();
@@ -414,6 +541,10 @@ void sendMigrationStatus(AsyncWebServerRequest *request) {
   json["redeeming"] = migrationRedeemRunning;
   json["codeAccepted"] = migrationCodeAccepted;
   json["codeError"] = migrationCodeError;
+  json["netCheckRunning"] = netCheckRunning;
+  json["netCheckOk"] = netCheckOk;
+  json["netCheckStage"] = netCheckStage;
+  json["netCheckError"] = netCheckError;
 
   String body = "";
   json.printTo(body);
@@ -524,17 +655,9 @@ void registerMigrationRoutes(AsyncWebServer *server) {
 
       String ssid = json["ssid"].as<String>();
       ssid.trim();
+      String pass = json["pass"].as<String>();
 
-      if (ssid.length() > 0) {
-        WIFI_UPDATE_SSID = ssid;
-        WIFI_UPDATE_PASSWORD = json["pass"].as<String>();
-        WIFI_AUTO_UPDATE_ENABLED = true;
-        preferences.putString("wifi_ssid", WIFI_UPDATE_SSID);
-        preferences.putString("wifi_pass", WIFI_UPDATE_PASSWORD);
-        preferences.putBool("wifi_auto", true);
-      }
-
-      if (WIFI_UPDATE_SSID.length() == 0) {
+      if (ssid.length() == 0 && WIFI_UPDATE_SSID.length() == 0) {
         request->send(400, "text/plain", "Укажите имя домашней сети Wi-Fi");
         return;
       }
@@ -549,16 +672,101 @@ void registerMigrationRoutes(AsyncWebServer *server) {
         return;
       }
 
+      // Флаг ставим до сохранения сети: фоновая задача обновлений проверяет его
+      // и не должна начать своё подключение по только что записанным настройкам.
       pendingMigrationCode = code;
       migrationCodeError = "";
       migrationCodeAccepted = false;
       migrationRedeemRunning = true;
       migrationStep = "Проверяем код мастера";
 
+      if (ssid.length() > 0) {
+        WIFI_UPDATE_SSID = ssid;
+        WIFI_UPDATE_PASSWORD = pass;
+      }
+
+      WIFI_AUTO_UPDATE_ENABLED = true;
+      preferences.putString("wifi_ssid", WIFI_UPDATE_SSID);
+      preferences.putString("wifi_pass", WIFI_UPDATE_PASSWORD);
+      preferences.putBool("wifi_auto", true);
+
       if (!startDeviceJob(migrationRedeemJob, "TaskMigrationCode", DEVICE_JOB_STACK)) {
         migrationRedeemRunning = false;
         migrationStep = "";
         request->send(503, "text/plain", "Не хватает памяти на проверку кода");
+        return;
+      }
+
+      request->send(202, "application/json", "{\"started\":true}");
+    });
+
+  // Кнопка «Проверить подключение»: тот же путь, что у перехода, но без кода
+  // и перепрошивки — подключение к домашней сети, часы и ответ сервиса по HTTPS.
+  server->on("/api/migration/check", HTTP_POST, [](AsyncWebServerRequest *request) {}, nullptr,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+      static String body;
+      static bool denied;
+
+      if (index == 0) {
+        body = "";
+        denied = total > 1024 || !migrationRedeemAllowed(request);
+
+        if (denied) {
+          request->send(403, "text/plain", "Нужен доступ из сети блока или ключ устройства");
+          return;
+        }
+
+        body.reserve(total + 1);
+      }
+
+      if (denied) {
+        return;
+      }
+
+      body.concat((const char *)data, len);
+
+      if (index + len < total) {
+        return;
+      }
+
+      DynamicJsonBuffer jsonBuffer;
+      JsonObject &json = jsonBuffer.parseObject(body);
+      body = "";
+
+      if (!json.success()) {
+        request->send(400, "text/plain", "Ожидается JSON с сетью Wi-Fi");
+        return;
+      }
+
+      String ssid = json["ssid"].as<String>();
+      ssid.trim();
+
+      if (ssid.length() == 0) {
+        request->send(400, "text/plain", "Укажите имя домашней сети Wi-Fi");
+        return;
+      }
+
+      if (migrationInProgress() || otaManager.isUpdating()) {
+        request->send(409, "text/plain", "Проверка, переход или обновление уже выполняются");
+        return;
+      }
+
+      netCheckError = "";
+      netCheckOk = false;
+      netCheckStage = "Подключаемся к домашней сети";
+      netCheckRunning = true;
+
+      WIFI_UPDATE_SSID = ssid;
+      WIFI_UPDATE_PASSWORD = json["pass"].as<String>();
+      WIFI_AUTO_UPDATE_ENABLED = true;
+      preferences.putString("wifi_ssid", WIFI_UPDATE_SSID);
+      preferences.putString("wifi_pass", WIFI_UPDATE_PASSWORD);
+      preferences.putBool("wifi_auto", true);
+
+      if (!startDeviceJob(migrationNetCheckJob, "TaskNetCheck", DEVICE_JOB_STACK)) {
+        netCheckRunning = false;
+        netCheckStage = "";
+        request->send(503, "text/plain", "Не хватает памяти на проверку подключения");
         return;
       }
 
