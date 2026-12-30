@@ -129,6 +129,13 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
   http.setTimeout(30000);
   int code = http.GET();
 
+  if (code <= 0) {
+    migrationError = "сервис недоступен при загрузке: " + httpTransportErrorText(code) +
+                     " (код " + String(code) + ")";
+    http.end();
+    return;
+  }
+
   if (code != HTTP_CODE_OK) {
     migrationError = "сервис не отдал прошивку (код " + String(code) + ")";
     http.end();
@@ -212,12 +219,16 @@ void migrationTask(void *parameter) {
   size_t expectedSize = (size_t)target[3].toInt();
   delete[] target;
 
-  // Задача работает на ядре 1, а рукопожатие TLS и проверка подписи сертификата
-  // считают криптографию несколько секунд подряд, не уступая процессор: сторожевой
-  // таймер ядра принимает это за зависание. На время загрузки снимаем его с дежурства.
+  // Задача работает на ядре 1, но стирание будущего слота (~1.5 МБ) и запись во флеш
+  // идут с выключенным кэшем и останавливают оба ядра: сторожевой таймер любого из них
+  // принимает это за зависание и перезагружает блок прямо посреди стирания. Поэтому
+  // снимаем оба таймера — так же, как OTA-путь делает disableCore0WDT(). Заодно это
+  // закрывает рукопожатие TLS, которое тоже считает криптографию несколько секунд.
+  disableCore0WDT();
   disableCore1WDT();
   migrationDownloadAndStage(url, expectedMd5, expectedSha256, expectedSize);
   enableCore1WDT();
+  enableCore0WDT();
 
   // Сюда доходим только при ошибке: при успехе устройство уже перезагружается.
   Serial.print("Migration failed: ");
