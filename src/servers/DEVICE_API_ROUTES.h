@@ -432,23 +432,6 @@ server->on("/flash", HTTP_GET, [] (AsyncWebServerRequest *request)
 // точкой доступа (у неё APSSID1/APPSK1), ни остальной прошивкой, — то есть не делал
 // ничего. Имя и пароль точки доступа меняет /wifi.
 
-server->on("/wifi", HTTP_GET, [] (AsyncWebServerRequest *request) 
-  {
-    if (!dedCoreChangeAllowed(request)) {
-      dedCoreDenyKey(request);
-      return;
-    }
-
-    if (request->hasParam("ssid")) 
-    {
-       // Через общий обработчик: он ставит признак смены, по которому
-       // сопряжённые модули получают новые параметры до перезапуска сети.
-       applyApSettings(request->getParam("ssid")->value(),
-                       request->hasParam("appsk") ? request->getParam("appsk")->value() : String(""));
-    }
-    request->send(200, "text/plain", "OK");
-  });
-
 server->on("/wifi/auto", HTTP_GET, [] (AsyncWebServerRequest *request) 
   {
     if (!dedCoreChangeAllowed(request)) {
@@ -887,6 +870,27 @@ server->on("/wifi/pass", HTTP_GET, [] (AsyncWebServerRequest *request)
     }
 
     request->send(200, "text/plain", APPSK1);
+  });
+
+// Общий /wifi регистрируем последним: ESPAsyncWebServer считает обработчик
+// подходящим, если путь запроса начинается с его пути и «/», поэтому стоящий
+// раньше /wifi перехватывал /wifi/scan, /wifi/auto, /wifi/connect, /wifi/ssid
+// и /wifi/pass и отвечал им «OK» — страница падала на разборе JSON.
+server->on("/wifi", HTTP_GET, [] (AsyncWebServerRequest *request) 
+  {
+    if (!dedCoreChangeAllowed(request)) {
+      dedCoreDenyKey(request);
+      return;
+    }
+
+    if (request->hasParam("ssid")) 
+    {
+       // Через общий обработчик: он ставит признак смены, по которому
+       // сопряжённые модули получают новые параметры до перезапуска сети.
+       applyApSettings(request->getParam("ssid")->value(),
+                       request->hasParam("appsk") ? request->getParam("appsk")->value() : String(""));
+    }
+    request->send(200, "text/plain", "OK");
   });
 
 server->on("/core/reboot", HTTP_GET, [] (AsyncWebServerRequest *request)
