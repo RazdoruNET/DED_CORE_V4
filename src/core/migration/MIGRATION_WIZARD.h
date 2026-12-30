@@ -53,6 +53,11 @@ pre{white-space:pre-wrap;word-break:break-word;font-size:12px;color:#9ad;margin:
 max-height:130px;overflow:auto}
 .bar{height:8px;background:#262626;border-radius:5px;overflow:hidden;margin:10px 0 6px}
 .bar i{display:block;height:100%;width:0;background:#c8102e;transition:width .3s}
+.bar.indeterminate i{width:35%;animation:slide 1.1s ease-in-out infinite}
+.bar.busy i{background:repeating-linear-gradient(45deg,#c8102e 0 12px,#8f0b20 12px 24px);
+background-size:34px 34px;animation:stripes .7s linear infinite}
+@keyframes slide{0%{margin-left:-35%}100%{margin-left:100%}}
+@keyframes stripes{from{background-position:0 0}to{background-position:34px 0}}
 a{color:#ff8a7a}
 </style></head>
 <body>
@@ -119,6 +124,14 @@ var $ = function (id) { return document.getElementById(id); };
 
 var startBusy = false;
 var startClickedAt = 0;
+var lastStatus = null;
+var busyKey = '';
+var busySince = 0;
+
+function busyElapsed(key) {
+  if (busyKey !== key) { busyKey = key; busySince = Date.now(); return 0; }
+  return Math.round((Date.now() - busySince) / 1000);
+}
 
 function log(id, text) { $(id).textContent = text; }
 
@@ -214,41 +227,57 @@ function paint(s) {
   $('s-code').textContent = codeText;
   $('s-code').className = codeClass;
 
-  var stepText = s.step || '—';
+  var stepText = s.step || '';
   var pct = s.progress || 0;
+  var barClass = 'bar';
 
   if (!s.needed) {
+    busyKey = '';
     $('s-state').textContent = 'переход выполнен';
     $('s-state').className = 'ok';
     $('s-step').textContent = 'Блок работает на новой разметке.';
   } else if (s.running) {
+    var runSec = busyElapsed('run');
     $('s-state').textContent = 'выполняется';
     $('s-state').className = 'bad';
-    $('s-step').textContent = stepText + ' — ' + pct + '%';
+    $('s-step').textContent = (stepText || 'Загрузка образа') + ' — ' + pct + '%' +
+      (pct > 0 ? '' : ' (' + runSec + ' с)');
+    barClass = 'bar busy';
   } else if (s.redeeming) {
+    var redeemSec = busyElapsed('redeem');
     $('s-state').textContent = 'проверяем код';
     $('s-state').className = 'dim';
-    $('s-step').textContent = stepText || 'Блок обращается к сервису…';
+    $('s-step').textContent = (stepText || 'Блок обращается к сервису…') + ' (' + redeemSec + ' с)';
+    barClass = 'bar indeterminate';
+  } else if (s.codeAccepted && s.error) {
+    busyKey = '';
+    $('s-state').textContent = 'ошибка';
+    $('s-state').className = 'bad';
+    $('s-step').textContent = 'Ошибка перехода: ' + s.error;
   } else if (s.codeAccepted) {
+    var acceptedSec = busyElapsed('accepted');
     $('s-state').textContent = 'код принят';
     $('s-state').className = 'ok';
-    $('s-step').textContent = stepText || 'Переход начнётся автоматически.';
+    $('s-step').textContent = (stepText || 'Переход начнётся автоматически.') + ' (' + acceptedSec + ' с)';
+    barClass = 'bar indeterminate';
   } else {
+    busyKey = '';
     $('s-state').textContent = 'ожидает';
     $('s-state').className = 'dim';
     $('s-step').textContent = s.codeError || s.step ||
       'Укажите домашний Wi-Fi и одноразовый код мастера.';
   }
 
+  $('s-bar').parentNode.className = barClass;
   $('s-bar').style.width = (!s.needed ? 100 : pct) + '%';
 
-  if (startBusy && (s.running || s.redeeming || s.codeAccepted || s.codeError)) {
+  if (startBusy && (s.running || s.redeeming || s.codeAccepted || s.codeError || s.error)) {
     startBusy = false;
   } else if (startBusy && Date.now() - startClickedAt > 5000) {
     startBusy = false;
   }
 
-  var busy = s.running || s.redeeming || s.codeAccepted;
+  var busy = s.running || s.redeeming || (s.codeAccepted && !s.error);
   $('start').disabled = !s.needed || busy || s.rpm > 100 || startBusy;
 
   if (!s.needed) {
@@ -257,6 +286,8 @@ function paint(s) {
     $('start-why').textContent = 'Идёт переход: ' + stepText + ' (' + pct + '%). Не отключайте питание.';
   } else if (s.redeeming) {
     $('start-why').textContent = 'Проверяем код на сервисе…';
+  } else if (s.codeAccepted && s.error) {
+    $('start-why').textContent = 'Ошибка перехода: ' + s.error + ' Можно нажать «Обновиться» ещё раз.';
   } else if (s.codeAccepted) {
     $('start-why').textContent = 'Код принят — переход начнётся автоматически. Не отключайте питание.';
   } else if (s.rpm > 100) {
@@ -275,8 +306,10 @@ function paint(s) {
 
 function pollMigration() {
   return get('/api/migration').then(function (t) {
-    paint(JSON.parse(t));
+    lastStatus = JSON.parse(t);
+    paint(lastStatus);
   }).catch(function () {
+    busyKey = '';
     $('s-state').textContent = 'нет связи';
     $('s-step').textContent = 'Блок не отвечает — проверьте подключение к его точке доступа.';
   });
@@ -448,6 +481,8 @@ $('start').onclick = function () {
   refreshStatus();
   pollMigration();
   setInterval(pollMigration, 2000);
+  // Раз в секунду обновляем счётчик ожидания, чтобы страница не выглядела зависшей.
+  setInterval(function () { if (lastStatus) { paint(lastStatus); } }, 1000);
 })();
 </script>
 </body></html>)HTML";

@@ -19,7 +19,7 @@ void TaskOtaCode(void * parameter) {
   serviceEnsureTime(30000);
 
   for (;;) {
-    if (!migrationInProgress()) {
+    if (!migrationFlowActive()) {
       if (WIFI_SCAN_REQUESTED) {
         // Сканирование занимает секунды, поэтому идёт здесь, а не в обработчике команды.
         WIFI_SCAN_REQUESTED = false;

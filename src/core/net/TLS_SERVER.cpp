@@ -647,6 +647,12 @@ bool tlsFetchFromService(String &error) {
 // поэтому в куче есть непрерывный участок под буферы mbedTLS (33 КБ) — в рабочем
 // режиме его уже нет, и рукопожатие с сервисом падает.
 void tlsStartupCertificateCheck() {
+#ifdef DED_CORE_LEGACY_LAYOUT
+  // Сертификат нужен интерфейсу V4 по HTTPS; переходная прошивка его не отдаёт
+  // и не тратит на его загрузку память, нужную рукопожатию за образом перехода.
+  return;
+#endif
+
   if (WiFi.status() != WL_CONNECTED) {
     return;
   }
@@ -1669,7 +1675,12 @@ static void tlsModeArmProbe() {
 }
 
 void tlsModeInit() {
-#ifdef DED_CORE_NO_BLE
+#ifdef DED_CORE_LEGACY_LAYOUT
+  // Прошивке перехода HTTPS-сервер не нужен: её интерфейс — визард на HTTP.
+  // Поднятый HTTPS включал tlsModeHttpsActive(), и цикл задачи сервера навсегда
+  // пропускал maybeStartMigrationFromService — переход не начинался сам.
+  return;
+#elif defined(DED_CORE_NO_BLE)
   // Bluetooth в этой сборке нет — держим HTTPS постоянно.
   startTlsServer();
 #else
@@ -1765,6 +1776,13 @@ static void tlsModeToBle() {
 }
 
 void tlsModeHandle() {
+#ifdef DED_CORE_LEGACY_LAYOUT
+  // Прошивка перехода живёт только по HTTP: HTTPS-сервер здесь не поднимаем.
+  // Иначе tlsModeHttpsActive() становится true, и цикл задачи сервера навсегда
+  // пропускает maybeStartMigrationFromService — переход не начинается сам.
+  return;
+#endif
+
   if (tlsHttpsRequested) {
     tlsHttpsRequested = false;
     tlsModeToHttps();

@@ -52,6 +52,7 @@ private:
     void onProgress(size_t progress, size_t total);
     bool parseFirmwareInfo(const String& json, FirmwareInfo& info);
     void loadDeviceKey();
+    void loadMigrationRules();
     
 public:
     OTAManager();

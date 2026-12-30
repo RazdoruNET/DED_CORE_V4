@@ -29,11 +29,29 @@ OTAManager::OTAManager() {
 void OTAManager::begin() {
     initialized = true;
     loadDeviceKey();
+    loadMigrationRules();
     Serial.println("OTAManager initialized");
     Serial.print("Firmware server URL: ");
     Serial.println(firmwareServerURL);
     Serial.print("Current version: ");
     Serial.println(currentVersion);
+}
+
+// Правила перехода, полученные при погашении одноразового кода, храним в NVS:
+// если блок перезагрузится между проверкой кода и скачиванием образа, он продолжит
+// переход сам, а не останется с «код принят» до нового кода от мастера.
+void OTAManager::loadMigrationRules() {
+    String url = preferences.getString("mig_url", "");
+
+    if (url.length() == 0) {
+        return;
+    }
+
+    lastFirmwareInfo.migrationRequired = true;
+    lastFirmwareInfo.migrationUrl = url;
+    lastFirmwareInfo.migrationMd5 = preferences.getString("mig_md5", "");
+    lastFirmwareInfo.migrationSha256 = preferences.getString("mig_sha", "");
+    lastFirmwareInfo.migrationSize = preferences.getUInt("mig_size", 0);
 }
 
 // Ключ устройства хранится в NVS (namespace "ded_box") и выдаётся мастером при
@@ -425,4 +443,9 @@ void OTAManager::applyMigrationRules(const String& url, const String& md5, const
     lastFirmwareInfo.migrationMd5 = md5;
     lastFirmwareInfo.migrationSha256 = sha256;
     lastFirmwareInfo.migrationSize = size;
+
+    preferences.putString("mig_url", url);
+    preferences.putString("mig_md5", md5);
+    preferences.putString("mig_sha", sha256);
+    preferences.putUInt("mig_size", size);
 }

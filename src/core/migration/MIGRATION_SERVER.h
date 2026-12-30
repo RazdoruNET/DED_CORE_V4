@@ -52,6 +52,12 @@ bool migrationInProgress() {
   return migrationRunning || migrationRedeemRunning || netCheckRunning;
 }
 
+// Код уже принят, и переход вот-вот начнётся: фоновой проверке обновлений в это
+// время нельзя поднимать своё TLS-соединение — оно отнимет память у загрузки образа.
+bool migrationFlowActive() {
+  return migrationInProgress() || migrationCodeAccepted;
+}
+
 // Понятная причина, по которой не вышло подключиться к домашней сети.
 String wifiConnectFailureText() {
   if (WIFI_UPDATE_STATUS == "network_not_found") {
@@ -76,8 +82,12 @@ String httpTransportErrorText(int code) {
   return text;
 }
 
+// «Двигатель заглушён» — тот же порог, что у кнопок обновления и визарда (RPM > 100).
+// Ноль требовал строгого равенства, а на заглушённом моторе датчик даёт единичные
+// импульсы (шум, наводки), и переход молча не запускался: RPM = 1..100 считался
+// работающим двигателем, хотя интерфейс разрешал нажать «Обновиться».
 bool engineIsStopped() {
-  return RPM <= 0;
+  return RPM <= 100;
 }
 
 // Скачиваем образ и укладываем его в будущий слот. Ничего не переключаем —
@@ -263,9 +273,13 @@ bool startMigration(const String &url, const String &md5, const String &sha256, 
 // Так сделано намеренно: приложение открыто по HTTPS, а устройство отвечает по HTTP —
 // браузер запретил бы приложению обратиться к блоку напрямую (mixed content).
 // Устройство же само ходит в сервис и получает и разрешение, и адрес образа.
-void maybeStartMigrationFromService() {
-  static unsigned long lastAttempt = 0;
+static unsigned long migrationStartAttemptAt = 0;
 
+void resetMigrationStartThrottle() {
+  migrationStartAttemptAt = 0;
+}
+
+void maybeStartMigrationFromService() {
   if (migrationInProgress() || !partitionMigrationNeeded()) {
     return;
   }
@@ -276,7 +290,7 @@ void maybeStartMigrationFromService() {
   }
 
   // Переход — операция с записью во флеш, повторяем не чаще раза в минуту.
-  if (lastAttempt != 0 && millis() - lastAttempt < 60000) {
+  if (migrationStartAttemptAt != 0 && millis() - migrationStartAttemptAt < 60000) {
     return;
   }
 
@@ -286,16 +300,35 @@ void maybeStartMigrationFromService() {
     return;
   }
 
-  if (!engineIsStopped() || WiFi.status() != WL_CONNECTED) {
+  // Человек видит на странице, чего именно ждёт переход, а не пустой прогресс.
+  // Сравниваем строку, чтобы не переписывать её каждые 2 мс (функция зовётся из цикла).
+  if (!engineIsStopped()) {
+    if (migrationStep != "Двигатель запущен — переход начнётся после остановки") {
+      migrationStep = "Двигатель запущен — переход начнётся после остановки";
+    }
     return;
   }
 
-  lastAttempt = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (migrationStep != "Нет связи с домашней сетью — ждём подключения") {
+      migrationStep = "Нет связи с домашней сетью — ждём подключения";
+    }
+    return;
+  }
+
+  if (migrationStep != "Начинаем переход") {
+    migrationStep = "Начинаем переход";
+  }
+  migrationStartAttemptAt = millis();
 
   String error;
   if (startMigration(info.migrationUrl, info.migrationMd5, info.migrationSha256, info.migrationSize, error)) {
     Serial.println("Migration: started on service request");
   } else {
+    // Раньше причина оставалась только в Serial, а на странице навсегда застывало
+    // «код принят — начинаем переход». Теперь она видна в интерфейсе.
+    migrationError = error;
+    migrationStep = "";
     Serial.print("Migration: not started: ");
     Serial.println(error);
   }
@@ -427,6 +460,7 @@ void migrationRedeemTaskBody(const String &code) {
   otaManager.applyMigrationRules(downloadUrl, md5, sha256, size);
   migrationCodeAccepted = true;
   migrationStep = "Код принят — начинаем переход";
+  resetMigrationStartThrottle();
   migrationRedeemRunning = false;
   Serial.println("Migration: code accepted, starting transition automatically");
 }
@@ -677,6 +711,8 @@ void registerMigrationRoutes(AsyncWebServer *server) {
       pendingMigrationCode = code;
       migrationCodeError = "";
       migrationCodeAccepted = false;
+      migrationError = "";
+      resetMigrationStartThrottle();
       migrationRedeemRunning = true;
       migrationStep = "Проверяем код мастера";
 
