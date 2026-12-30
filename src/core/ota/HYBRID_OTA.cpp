@@ -114,6 +114,10 @@ FirmwareInfo HybridOTAManager::getLastFirmwareInfo() {
     return httpOta.getLastFirmwareInfo();
 }
 
+void HybridOTAManager::applyMigrationRules(const String& url, const String& md5, const String& sha256, uint32_t size) {
+    httpOta.applyMigrationRules(url, md5, sha256, size);
+}
+
 bool HybridOTAManager::isInitialized() {
     return initialized;
 }

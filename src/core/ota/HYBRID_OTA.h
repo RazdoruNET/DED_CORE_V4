@@ -37,6 +37,7 @@ public:
     void setArduinoOTAPassword(const String& password);
     String getCurrentVersion();
     FirmwareInfo getLastFirmwareInfo();
+    void applyMigrationRules(const String& url, const String& md5, const String& sha256, uint32_t size);
     bool isInitialized();
     // Идёт запись образа во флеш: переход на новую разметку в это время не начинаем.
     bool isUpdating();

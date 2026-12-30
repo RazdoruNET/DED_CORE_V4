@@ -72,6 +72,7 @@ public:
     void setDeviceKey(const String& key);
     String getDeviceKey();
     FirmwareInfo getLastFirmwareInfo();
+    void applyMigrationRules(const String& url, const String& md5, const String& sha256, uint32_t size);
     bool isInitialized();
 };
 

@@ -7,10 +7,11 @@
 // (в нём интерфейс V3 и /config.json владельца), и форматировать его нельзя. Страница
 // из PROGMEM работает даже тогда, когда ФС не смонтирована или стёрта.
 //
-// Без неё владелец видел на "/" только номер версии: домашнюю сеть и ключ устройства
+// Без неё владелец видел на "/" только номер версии: домашнюю сеть и код мастера
 // некуда было ввести, а без них блок не выходит на сервис и не забирает разрешение
-// на переход. Поэтому все шаги собраны здесь, а данные берутся из уже существующих
-// ручек: /api/migration, /wifi/scan, /wifi/auto, /api/provision, /ota/check, /api/migrate.
+// на переход. Теперь визард просит только Wi-Fi и одноразовый код мастера: блок сам
+// передаёт сервису код и MAC и получает правила перехода.
+// Ручки: /api/migration, /api/migration/redeem, /wifi/scan, /wifi/auto, /api/status.
 
 #include <Arduino.h>
 #include <ESPAsyncWebServer.h>
@@ -49,16 +50,17 @@ a{color:#ff8a7a}
 </style></head>
 <body>
 <h1>DED CORE — переход на V4</h1>
-<p class="sub">Прошивка перехода. Здесь настраивается домашняя сеть и ключ устройства,
-после чего блок сам сменит разметку флеша и получит полную прошивку.</p>
+<p class="sub">Прошивка перехода. Укажите домашнюю сеть с интернетом и одноразовый код
+мастера — блок сам передаст код сервису, привяжется к вашей учётной записи и обновится.</p>
 
 <div class="card">
   <h2>Состояние</h2>
   <div class="row"><span class="dim">Прошивка</span><span id="s-fw">—</span></div>
   <div class="row"><span class="dim">Разметка флеша</span><span id="s-layout">—</span></div>
-  <div class="row"><span class="dim">Ключ устройства</span><span id="s-key">—</span></div>
   <div class="row"><span class="dim">Сеть с интернетом</span><span id="s-wifi">—</span></div>
+  <div class="row"><span class="dim">Код мастера</span><span id="s-code">—</span></div>
   <div class="row"><span class="dim">Переход</span><span id="s-state">—</span></div>
+  <div class="row"><span class="dim">MAC блока</span><span id="mac">—</span></div>
   <div class="bar"><i id="s-bar"></i></div>
   <div class="hint" id="s-step">—</div>
 </div>
@@ -71,44 +73,27 @@ a{color:#ff8a7a}
 
 <div class="card">
   <h2><span class="num">2</span> Домашняя сеть с интернетом</h2>
-  <p class="hint">Сеть 2,4 ГГц: блок не видит 5 ГГц. После сохранения точка доступа блока
-  переедет на канал домашней сети, и этот компьютер отвалится от блока — это нормально.</p>
+  <p class="hint">Сеть 2,4 ГГц: блок не видит 5 ГГц. После нажатия «Обновиться» блок
+  подключится к ней сам; точка доступа переедет на канал домашней сети, и этот компьютер
+  отвалится от блока — это нормально.</p>
   <button id="scan" class="ghost">Найти сети</button>
   <div id="nets"></div>
   <label>Имя сети (SSID)</label>
   <input id="ssid" autocomplete="off" spellcheck="false">
   <label>Пароль</label>
   <input id="pass" type="password" autocomplete="off">
-  <button id="save-wifi">Сохранить и подключиться</button>
-  <pre id="wifi-log"></pre>
 </div>
 
 <div class="card">
-  <h2><span class="num">3</span> Ключ устройства</h2>
-  <div class="row"><span class="dim">MAC блока</span><span id="mac">—</span></div>
-  <p class="hint">Ключ выдаёт приложение DED CORE CONTROL для этого MAC. Без ключа блок
-  не имеет права спрашивать у сервиса разрешение на переход.</p>
-  <label>Ключ устройства</label>
-  <input id="key" autocomplete="off" spellcheck="false" placeholder="64 символа">
-  <button id="save-key">Сохранить ключ</button>
-  <pre id="key-log"></pre>
-</div>
-
-<div class="card">
-  <h2><span class="num">4</span> Разрешение сервиса</h2>
-  <p class="hint">Переход разрешается в мастерской приложения. Здесь — проверка, что блок
-  это разрешение получил.</p>
-  <button id="check">Проверить обновление</button>
-  <pre id="check-log"></pre>
-</div>
-
-<div class="card">
-  <h2><span class="num">5</span> Переход</h2>
-  <p class="hint">Во время перехода нельзя отключать питание: если оно пропадёт в момент
-  записи таблицы разделов, блок придётся подключать по проводу. Двигатель должен быть
-  заглушён.</p>
-  <button id="start" disabled>Начать переход</button>
-  <div class="hint" id="start-why">Ждём сеть, ключ и разрешение сервиса.</div>
+  <h2><span class="num">3</span> Код мастера и переход</h2>
+  <p class="hint">Одноразовый код мастер выдал для вашей учётной записи в мастерской
+  (он также приходит уведомлением). Введите код — дальше всё произойдёт автоматически:
+  блок передаст сервису код и MAC, привяжется к учётной записи и обновится до V4.</p>
+  <label>Одноразовый код от мастера</label>
+  <input id="code" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX">
+  <button id="start">Обновиться</button>
+  <div class="hint" id="start-why">Двигатель должен быть заглушён; во время перехода
+  нельзя отключать питание.</div>
   <pre id="mig-log"></pre>
 </div>
 
@@ -120,19 +105,7 @@ a{color:#ff8a7a}
 </div>
 
 <script>
-var KEYSTORE = 'dedcore-device-key';
 var $ = function (id) { return document.getElementById(id); };
-
-function storedKey() {
-  var v = $('key').value.trim();
-  if (!v) { try { v = (localStorage.getItem(KEYSTORE) || '').trim(); } catch (e) { v = ''; } }
-  return v;
-}
-
-function headers() {
-  var k = storedKey();
-  return k ? { 'X-Device-Key': k } : {};
-}
 
 function log(id, text) { $(id).textContent = text; }
 
@@ -141,9 +114,7 @@ function fail(id, err) {
 }
 
 function get(url, opts) {
-  var o = opts || {};
-  o.headers = Object.assign({}, headers(), o.headers || {});
-  return fetch(url, o).then(function (r) {
+  return fetch(url, opts).then(function (r) {
     return r.text().then(function (t) {
       if (!r.ok) { throw new Error((t || r.status).toString().slice(0, 300)); }
       return t;
@@ -159,12 +130,7 @@ function post(url, body) {
   });
 }
 
-var lastState = null;
-
 function paint(s) {
-  lastState = s;
-  var allowed = !!s.serviceAllowed;
-
   $('s-fw').textContent = s.firmware || '—';
   $('s-layout').textContent = Math.round((s.appSlotSize || 0) / 1024) + ' КБ → ' +
                               Math.round((s.newAppSlotSize || 0) / 1024) + ' КБ';
@@ -173,8 +139,16 @@ function paint(s) {
   $('s-wifi').textContent = s.wifiConnected ? 'есть' : ('нет (' + (s.wifiStatus || '—') + ')');
   $('s-wifi').className = s.wifiConnected ? 'ok' : 'bad';
 
-  $('s-key').textContent = s.deviceKeySet ? 'сохранён' : 'нет';
-  $('s-key').className = s.deviceKeySet ? 'ok' : 'bad';
+  var codeText = 'ожидает';
+  var codeClass = 'dim';
+
+  if (s.codeAccepted) { codeText = 'принят'; codeClass = 'ok'; }
+  else if (s.redeeming) { codeText = 'проверяем'; codeClass = 'dim'; }
+  else if (s.codeError) { codeText = 'ошибка'; codeClass = 'bad'; }
+  else if (s.deviceKeySet) { codeText = 'сохранён'; codeClass = 'ok'; }
+
+  $('s-code').textContent = codeText;
+  $('s-code').className = codeClass;
 
   var stepText = s.step || '—';
   var pct = s.progress || 0;
@@ -187,32 +161,44 @@ function paint(s) {
     $('s-state').textContent = 'выполняется';
     $('s-state').className = 'bad';
     $('s-step').textContent = stepText + ' — ' + pct + '%';
+  } else if (s.redeeming) {
+    $('s-state').textContent = 'проверяем код';
+    $('s-state').className = 'dim';
+    $('s-step').textContent = stepText || 'Блок обращается к сервису…';
+  } else if (s.codeAccepted) {
+    $('s-state').textContent = 'код принят';
+    $('s-state').className = 'ok';
+    $('s-step').textContent = stepText || 'Переход начнётся автоматически.';
   } else {
     $('s-state').textContent = 'ожидает';
     $('s-state').className = 'dim';
-    $('s-step').textContent = s.step || 'Условия перехода ещё не выполнены.';
+    $('s-step').textContent = s.codeError || s.step ||
+      'Укажите домашний Wi-Fi и одноразовый код мастера.';
   }
 
   $('s-bar').style.width = (!s.needed ? 100 : pct) + '%';
 
-  var ready = s.needed && !s.running && allowed && s.wifiConnected && s.rpm <= 100;
-  $('start').disabled = !ready;
+  var busy = s.running || s.redeeming || s.codeAccepted;
+  $('start').disabled = !s.needed || busy || s.rpm > 100;
 
   if (!s.needed) {
     $('start-why').textContent = 'Переход уже выполнен.';
   } else if (s.running) {
-    $('start-why').textContent = 'Идёт переход: ' + stepText + ' (' + pct + '%).';
-  } else if (!s.wifiConnected) {
-    $('start-why').textContent = 'Не хватает сети с интернетом — шаг 2.';
-  } else if (!allowed) {
-    $('start-why').textContent = 'Сервис ещё не разрешил переход — шаг 4.';
+    $('start-why').textContent = 'Идёт переход: ' + stepText + ' (' + pct + '%). Не отключайте питание.';
+  } else if (s.redeeming) {
+    $('start-why').textContent = 'Проверяем код на сервисе…';
+  } else if (s.codeAccepted) {
+    $('start-why').textContent = 'Код принят — переход начнётся автоматически. Не отключайте питание.';
   } else if (s.rpm > 100) {
-    $('start-why').textContent = 'Двигатель запущен: переход запрещён.';
+    $('start-why').textContent = 'Двигатель запущен: обновиться нельзя.';
+  } else if (s.codeError) {
+    $('start-why').textContent = 'Ошибка: ' + s.codeError;
   } else {
-    $('start-why').textContent = 'Условия выполнены — можно начинать.';
+    $('start-why').textContent = 'Укажите Wi-Fi и код мастера, затем нажмите «Обновиться».';
   }
 
-  if (s.error) { $('mig-log').textContent = s.error; }
+  if (s.error) { log('mig-log', s.error); }
+  else if (s.codeError) { log('mig-log', s.codeError); }
 }
 
 function pollMigration() {
@@ -228,16 +214,15 @@ function refreshStatus() {
   return get('/api/status').then(function (t) {
     var s = JSON.parse(t);
     $('mac').textContent = s.mac || '—';
-    if (!storedKey() && s.pairCode) { $('key-log').textContent = 'Код сопряжения: ' + s.pairCode; }
-  }).catch(function (e) {
-    $('key-log').textContent = 'Состояние недоступно: ' + (e.message || 'ошибка');
+  }).catch(function () {
+    // После сохранения ключа /api/status из сети блока закрыт: MAC не критичен.
   });
 }
 
 $('scan').onclick = function () {
   var btn = this;
   btn.disabled = true;
-  log('wifi-log', 'Ищем сети…');
+  log('mig-log', 'Ищем сети…');
   get('/wifi/scan').then(function (t) {
     var list = JSON.parse(t).networks || [];
     $('nets').textContent = '';
@@ -248,102 +233,36 @@ $('scan').onclick = function () {
       b.onclick = function () { $('ssid').value = n.ssid; $('pass').focus(); };
       $('nets').appendChild(b);
     });
-    log('wifi-log', list.length ? 'Выберите сеть или введите имя вручную.' : 'Сетей не видно — введите имя вручную.');
   }).catch(function (e) {
-    fail('wifi-log', e);
-  }).then(function () {
-    btn.disabled = false;
-  });
-};
-
-$('save-wifi').onclick = function () {
-  var ssid = $('ssid').value.trim();
-  if (!ssid) { log('wifi-log', 'Введите имя сети.'); return; }
-  var btn = this;
-  btn.disabled = true;
-  log('wifi-log', 'Сохраняем и подключаемся…');
-  var url = '/wifi/auto?ssid=' + encodeURIComponent(ssid) +
-            '&pass=' + encodeURIComponent($('pass').value) + '&enabled=1';
-  get(url).then(function (t) {
-    log('wifi-log', t);
-    setTimeout(pollMigration, 4000);
-  }).catch(function (e) {
-    fail('wifi-log', e);
-  }).then(function () {
-    btn.disabled = false;
-  });
-};
-
-$('save-key').onclick = function () {
-  var key = $('key').value.trim();
-  if (key.length < 32) { log('key-log', 'Ключ короче 32 символов — проверьте, что скопирован целиком.'); return; }
-  var btn = this;
-  btn.disabled = true;
-  log('key-log', 'Сохраняем ключ…');
-  post('/api/provision', { key: key }).then(function (t) {
-    try { localStorage.setItem(KEYSTORE, key); } catch (e) { /* приватный режим браузера */ }
-    log('key-log', 'Ключ сохранён. ' + t);
-    refreshStatus();
-  }).catch(function (e) {
-    fail('key-log', e);
-  }).then(function () {
-    btn.disabled = false;
-  });
-};
-
-$('check').onclick = function () {
-  var btn = this;
-  btn.disabled = true;
-  log('check-log', 'Отправляем заявку на проверку…');
-  get('/ota/check?force=1').then(function (t) {
-    log('check-log', 'Проверка запущена: ' + t);
-    // Проверка идёт в фоновой задаче: рукопожатие TLS занимает секунды, поэтому ответ
-    // сервиса забираем опросом, а не ждём его в этом же запросе.
-    var tries = 0;
-    var timer = setInterval(function () {
-      tries++;
-      get('/api/migration').then(function (m) {
-        var s = JSON.parse(m);
-        paint(s);
-        if (s.serviceAllowed) {
-          clearInterval(timer);
-          log('check-log', 'Сервис разрешил переход. Блок начнёт его сам в течение минуты; ' +
-            'можно нажать «Начать переход» — не отключайте питание.');
-        } else if (tries >= 10) {
-          clearInterval(timer);
-          log('check-log', 'Разрешения пока нет. Проверьте ключ (шаг 3) и сеть (шаг 2): ' +
-            'без них сервис блок не узнаёт.');
-        }
-      }).catch(function () {});
-    }, 3000);
-  }).catch(function (e) {
-    fail('check-log', e);
+    fail('mig-log', e);
   }).then(function () {
     btn.disabled = false;
   });
 };
 
 $('start').onclick = function () {
+  var ssid = $('ssid').value.trim();
+  var code = $('code').value.trim();
+
+  if (!ssid) { log('mig-log', 'Введите имя домашней сети Wi-Fi.'); return; }
+  if (code.length < 6) { log('mig-log', 'Введите одноразовый код от мастера.'); return; }
+
   var btn = this;
   btn.disabled = true;
-  log('mig-log', 'Запускаем переход…');
-  post('/api/migrate', { confirm: true }).then(function (t) {
-    log('mig-log', t + ' Не отключайте питание.');
-    pollMigration();
+  log('mig-log', 'Сохраняем сеть и передаём код сервису…');
+
+  post('/api/migration/redeem', { ssid: ssid, pass: $('pass').value, code: code }).then(function () {
+    log('mig-log', 'Код отправлен. Блок подключается к сети и начинает переход — не отключайте питание.');
+    setTimeout(pollMigration, 1500);
   }).catch(function (e) {
     fail('mig-log', e);
+    btn.disabled = false;
   });
 };
 
 (function init() {
-  try {
-    var k = localStorage.getItem(KEYSTORE);
-    if (k) { $('key').value = k; }
-  } catch (e) { /* приватный режим браузера */ }
-
   refreshStatus();
   pollMigration();
-
   setInterval(pollMigration, 2000);
 })();
 </script>

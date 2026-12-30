@@ -415,3 +415,14 @@ bool OTAManager::performUpdateInternal() {
 FirmwareInfo OTAManager::getLastFirmwareInfo() {
     return lastFirmwareInfo;
 }
+
+// Правила перехода, полученные при погашении одноразового кода мастера. Дальше
+// переход запускает общий механизм (maybeStartMigrationFromService) — так же, как
+// если бы сервис выдал разрешение в ответе на проверку обновлений.
+void OTAManager::applyMigrationRules(const String& url, const String& md5, const String& sha256, uint32_t size) {
+    lastFirmwareInfo.migrationRequired = true;
+    lastFirmwareInfo.migrationUrl = url;
+    lastFirmwareInfo.migrationMd5 = md5;
+    lastFirmwareInfo.migrationSha256 = sha256;
+    lastFirmwareInfo.migrationSize = size;
+}

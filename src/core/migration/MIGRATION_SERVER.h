@@ -22,6 +22,7 @@
 #include "core/ota/HYBRID_OTA.h"
 #include "core/migration/PARTITION_MIGRATION.h"
 #include "core/net/SERVICE_CLIENT.h"
+#include "servers/WIFI_SERVER.h"
 
 extern HybridOTAManager otaManager;
 
@@ -33,8 +34,15 @@ static volatile uint8_t migrationProgress = 0;
 static String migrationError;
 static String migrationStep;
 
+// Погашение одноразового кода мастера: пока идёт обращение к сервису, остальные
+// операции с флешем и проверка обновлений ждут, чтобы не тратить память на второй TLS.
+static volatile bool migrationRedeemRunning = false;
+static volatile bool migrationCodeAccepted = false;
+static String migrationCodeError;
+static String pendingMigrationCode;
+
 bool migrationInProgress() {
-  return migrationRunning;
+  return migrationRunning || migrationRedeemRunning;
 }
 
 bool engineIsStopped() {
@@ -174,7 +182,7 @@ void migrationTask(void *parameter) {
 }
 
 bool startMigration(const String &url, const String &md5, const String &sha256, size_t size, String &error) {
-  if (migrationRunning) {
+  if (migrationInProgress()) {
     error = "переход уже выполняется";
     return false;
   }
@@ -220,7 +228,7 @@ bool startMigration(const String &url, const String &md5, const String &sha256, 
 void maybeStartMigrationFromService() {
   static unsigned long lastAttempt = 0;
 
-  if (migrationRunning || !partitionMigrationNeeded()) {
+  if (migrationInProgress() || !partitionMigrationNeeded()) {
     return;
   }
 
@@ -255,8 +263,135 @@ void maybeStartMigrationFromService() {
   }
 }
 
+// Погашение одноразового кода мастера:
+//   1. блок подключается к домашней сети (её владелец указал в визарде);
+//   2. отправляет на сервис код и свой MAC по HTTPS;
+//   3. получает ключ устройства, привязку к владельцу и правила перехода;
+//   4. сохраняет ключ в NVS и правила в OTA-менеджере — дальше переход запускает
+//      maybeStartMigrationFromService, как после обычного разрешения сервиса.
+static void migrationRedeemFail(const String &message) {
+  migrationCodeError = message;
+  migrationStep = "";
+  migrationRedeemRunning = false;
+  Serial.print("Migration: code redemption failed: ");
+  Serial.println(message);
+}
+
+void migrationRedeemTaskBody(const String &code) {
+  // Ответ на POST /api/migration/redeem должен уйти в браузер до того, как блок
+  // переключит точку доступа на канал домашней сети.
+  vTaskDelay(500 / portTICK_PERIOD_MS);
+
+  if (WIFI_UPDATE_SSID.length() == 0) {
+    migrationRedeemFail("не указана домашняя сеть Wi-Fi");
+    return;
+  }
+
+  if (WiFi.status() != WL_CONNECTED || WiFi.SSID() != WIFI_UPDATE_SSID) {
+    migrationStep = "Подключаемся к домашней сети";
+    WIFI_LAST_ATTEMPT_TIME = 0;
+    connectToConfiguredWifi();
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    migrationRedeemFail("не удалось подключиться к домашней сети");
+    return;
+  }
+
+  WiFiClientSecure client;
+
+  if (!serviceClientSetup(client)) {
+    migrationRedeemFail("нет часов для проверки сертификата сервиса");
+    return;
+  }
+
+  migrationStep = "Проверяем код мастера";
+
+  String mac = WiFi.macAddress();
+  mac.replace(":", "");
+  mac.toLowerCase();
+
+  String url = String(SERVICE_BASE_URL) + "/device/migration-code?mac=" + mac;
+  uint32_t slotSize = currentApp0Size();
+
+  if (slotSize > 0) {
+    url += "&slot=" + String((unsigned long)slotSize);
+  }
+
+  url += "&type=Kernel";
+
+  HTTPClient http;
+
+  if (!http.begin(client, url)) {
+    migrationRedeemFail("не удалось начать проверку кода");
+    return;
+  }
+
+  http.addHeader("X-Migration-Code", code);
+  http.setTimeout(OTA_TIMEOUT);
+
+  int httpCode = http.GET();
+  String payload = http.getString();
+  http.end();
+
+  if (httpCode != HTTP_CODE_OK) {
+    DynamicJsonBuffer errorBuffer;
+    JsonObject &errorJson = errorBuffer.parseObject(payload);
+    const char *serviceError = errorJson.success() ? errorJson["error"].as<const char *>() : nullptr;
+
+    migrationRedeemFail(serviceError != nullptr
+                            ? String(serviceError)
+                            : ("сервис отклонил код (код " + String(httpCode) + ")"));
+    return;
+  }
+
+  DynamicJsonBuffer jsonBuffer;
+  JsonObject &root = jsonBuffer.parseObject(payload);
+
+  if (!root.success()) {
+    migrationRedeemFail("сервис вернул непонятный ответ");
+    return;
+  }
+
+  const char *deviceKey = root["deviceKey"].as<const char *>();
+
+  if (deviceKey != nullptr && strlen(deviceKey) >= 32) {
+    otaManager.setDeviceKey(String(deviceKey));
+    Serial.println("Migration: device key received and saved");
+  }
+
+  JsonObject &migration = root["migration"];
+
+  if (!migration.success() || migration["required"] != true) {
+    migrationRedeemFail("сервис не выдал правила перехода");
+    return;
+  }
+
+  String downloadUrl = migration["downloadUrl"].as<String>();
+  String md5 = migration["md5"].as<String>();
+  String sha256 = migration["sha256"].as<String>();
+  uint32_t size = migration["size"];
+
+  if (downloadUrl.length() == 0 || size == 0) {
+    migrationRedeemFail("сервис вернул неполные правила перехода");
+    return;
+  }
+
+  otaManager.applyMigrationRules(downloadUrl, md5, sha256, size);
+  migrationCodeAccepted = true;
+  migrationStep = "Код принят — начинаем переход";
+  migrationRedeemRunning = false;
+  Serial.println("Migration: code accepted, starting transition automatically");
+}
+
+void migrationRedeemJob() {
+  String code = pendingMigrationCode;
+  pendingMigrationCode = "";
+  migrationRedeemTaskBody(code);
+}
+
 void sendMigrationStatus(AsyncWebServerRequest *request) {
-  StaticJsonBuffer<896> jsonBuffer;
+  StaticJsonBuffer<1280> jsonBuffer;
   JsonObject &json = jsonBuffer.createObject();
 
   json["needed"] = partitionMigrationNeeded();
@@ -276,6 +411,9 @@ void sendMigrationStatus(AsyncWebServerRequest *request) {
   // без этого поля пришлось бы угадывать, выполнено ли условие для кнопки «Начать переход».
   json["serviceAllowed"] = otaManager.getLastFirmwareInfo().migrationRequired;
   json["deviceKeySet"] = otaManager.getDeviceKey().length() > 0;
+  json["redeeming"] = migrationRedeemRunning;
+  json["codeAccepted"] = migrationCodeAccepted;
+  json["codeError"] = migrationCodeError;
 
   String body = "";
   json.printTo(body);
@@ -323,10 +461,109 @@ bool migrationRequestAllowed(AsyncWebServerRequest *request) {
   return request->client()->localIP() == WiFi.softAPIP();
 }
 
+// Код мастера сам доказывает право на переход, а сеть блока — локальный канал
+// владельца: разрешаем запрос из точки доступа или по ключу устройства.
+bool migrationRedeemAllowed(AsyncWebServerRequest *request) {
+  if (otaManager.getDeviceKey().length() > 0 && dedCoreKeyMatches(request)) {
+    return true;
+  }
+
+  return dedCoreFromAccessPoint(request);
+}
+
 void registerMigrationRoutes(AsyncWebServer *server) {
   server->on("/api/migration", HTTP_GET, [](AsyncWebServerRequest *request) {
     sendMigrationStatus(request);
   });
+
+  // Визард перехода: владелец вводит домашний Wi-Fi и одноразовый код мастера,
+  // нажимает «Обновиться» — дальше блок всё делает сам.
+  server->on("/api/migration/redeem", HTTP_POST, [](AsyncWebServerRequest *request) {}, nullptr,
+    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+      static String body;
+      static bool denied;
+
+      if (index == 0) {
+        body = "";
+        denied = total > 1024 || !migrationRedeemAllowed(request);
+
+        if (denied) {
+          request->send(403, "text/plain", "Нужен доступ из сети блока или ключ устройства");
+          return;
+        }
+
+        body.reserve(total + 1);
+      }
+
+      if (denied) {
+        return;
+      }
+
+      body.concat((const char *)data, len);
+
+      if (index + len < total) {
+        return;
+      }
+
+      DynamicJsonBuffer jsonBuffer;
+      JsonObject &json = jsonBuffer.parseObject(body);
+      body = "";
+
+      if (!json.success()) {
+        request->send(400, "text/plain", "Ожидается JSON с сетью и кодом");
+        return;
+      }
+
+      String code = json["code"].as<String>();
+      code.trim();
+
+      if (code.length() < 6) {
+        request->send(400, "text/plain", "Нужен одноразовый код от мастера");
+        return;
+      }
+
+      String ssid = json["ssid"].as<String>();
+      ssid.trim();
+
+      if (ssid.length() > 0) {
+        WIFI_UPDATE_SSID = ssid;
+        WIFI_UPDATE_PASSWORD = json["pass"].as<String>();
+        WIFI_AUTO_UPDATE_ENABLED = true;
+        preferences.putString("wifi_ssid", WIFI_UPDATE_SSID);
+        preferences.putString("wifi_pass", WIFI_UPDATE_PASSWORD);
+        preferences.putBool("wifi_auto", true);
+      }
+
+      if (WIFI_UPDATE_SSID.length() == 0) {
+        request->send(400, "text/plain", "Укажите имя домашней сети Wi-Fi");
+        return;
+      }
+
+      if (migrationInProgress() || otaManager.isUpdating()) {
+        request->send(409, "text/plain", "Переход или обновление уже выполняется");
+        return;
+      }
+
+      if (!partitionMigrationNeeded()) {
+        request->send(409, "text/plain", "Разметка уже новая — переход не нужен");
+        return;
+      }
+
+      pendingMigrationCode = code;
+      migrationCodeError = "";
+      migrationCodeAccepted = false;
+      migrationRedeemRunning = true;
+      migrationStep = "Проверяем код мастера";
+
+      if (!startDeviceJob(migrationRedeemJob, "TaskMigrationCode", DEVICE_JOB_STACK)) {
+        migrationRedeemRunning = false;
+        migrationStep = "";
+        request->send(503, "text/plain", "Не хватает памяти на проверку кода");
+        return;
+      }
+
+      request->send(202, "application/json", "{\"started\":true}");
+    });
 
   server->on("/api/migrate", HTTP_POST, [](AsyncWebServerRequest *request) {}, nullptr,
     [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
