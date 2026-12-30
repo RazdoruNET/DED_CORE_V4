@@ -13,6 +13,7 @@
 // на оборотах такие паузы могли бы сбить зажигание.
 
 #include <Arduino.h>
+#include <esp_system.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
@@ -128,13 +129,18 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
     return;
   }
 
-  // Шаг, на котором блок остановился в прошлый раз, виден в журнале сервиса:
-  // параметр extra query игнорируется API, зато остаётся в логах шлюза.
+  // Диагностика перехода остаётся в журнале шлюза (лишние параметры API игнорирует):
+  // шаг, на котором блок остановился в прошлый раз, причина его перезагрузки и запас
+  // кучи. По ним видно, падает ли блок от паники, сторожа или нехватки памяти.
   String previousStage = preferences.getString("mig_stage", "");
+  downloadUrl += downloadUrl.indexOf('?') >= 0 ? '&' : '?';
+
   if (previousStage.length() > 0) {
-    downloadUrl += downloadUrl.indexOf('?') >= 0 ? '&' : '?';
-    downloadUrl += "stage=" + previousStage;
+    downloadUrl += "stage=" + previousStage + "&";
   }
+
+  downloadUrl += "reset=" + String((int)esp_reset_reason());
+  downloadUrl += "&heap=" + String(ESP.getFreeHeap()) + "-" + String(ESP.getMaxAllocHeap());
 
   setMigrationStage("get");
 
@@ -168,6 +174,8 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
     return;
   }
 
+  setMigrationStage("got200");
+
   int contentLength = http.getSize();
   size_t total = contentLength > 0 ? (size_t)contentLength : expectedSize;
 
@@ -187,7 +195,9 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
   setMigrationStage("download");
   migrationStep = "Загружаем прошивку";
   WiFiClient *stream = http.getStreamPtr();
-  uint8_t buffer[MIGRATION_CHUNK];
+  // Буфер в статике, а не на стеке задачи: его 2 КБ резервировались в кадре
+  // вместе с TLS-рукопожатием и приближали переполнение стека.
+  static uint8_t buffer[MIGRATION_CHUNK];
   size_t written = 0;
 
   while (http.connected() && written < total) {
@@ -296,9 +306,9 @@ bool startMigration(const String &url, const String &md5, const String &sha256, 
   argument[2] = sha256;
   argument[3] = String((unsigned long)size);
 
-  // Стек как у задачи обновлений: рукопожатию TLS и разбору сертификатов нужно
-  // заметно больше, чем обычной задаче; с 10 КБ загрузка падала на переполнении стека.
-  if (xTaskCreatePinnedToCore(migrationTask, "migration", DEVICE_JOB_STACK, argument, 1,
+  // Стеку с запасом: TLS с проверкой цепочки сертификатов и HTTPClient в задаче
+  // перехода плюс буфер чтения образа — 24 КБ оказалось в притык, даём 32 КБ.
+  if (xTaskCreatePinnedToCore(migrationTask, "migration", 32768, argument, 1,
                               &migrationTaskHandle, 1) != pdPASS) {
     delete[] argument;
     migrationRunning = false;
