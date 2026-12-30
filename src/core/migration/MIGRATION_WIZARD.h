@@ -68,6 +68,7 @@ a{color:#ff8a7a}
 <h1>DED CORE — переход на V4</h1>
 <p class="sub">Прошивка перехода. Укажите домашнюю сеть с интернетом и одноразовый код
 мастера — блок сам передаст код сервису, привяжется к вашей учётной записи и обновится.</p>
+<p class="hint" style="margin:-8px 0 12px">Страница перехода, версия 3</p>
 
 <div class="card">
   <h2>Состояние</h2>
@@ -187,11 +188,13 @@ var checkClickedAt = 0;
 var netFormForceOpen = false;
 
 function paintNetConnection(s) {
-  if (!s.wifiConnected) {
+  var connected = !!s.wifiConnected || !!s.netCheckOk;
+
+  if (!connected) {
     netFormForceOpen = false;
   }
 
-  var collapsed = !!s.wifiConnected && !netFormForceOpen;
+  var collapsed = connected && !netFormForceOpen;
   $('net-form').style.display = collapsed ? 'none' : '';
   $('net-connected').style.display = collapsed ? 'flex' : 'none';
 }
@@ -547,7 +550,9 @@ void registerMigrationWizardRoute(AsyncWebServer &server) {
     // разметку, а не старую копию из кеша (иначе новых кнопок на странице нет).
     AsyncWebServerResponse *response =
         request->beginResponse_P(200, "text/html", DED_CORE_MIGRATION_WIZARD_PAGE);
-    response->addHeader("Cache-Control", "no-store");
+    response->addHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    response->addHeader("Pragma", "no-cache");
+    response->addHeader("Expires", "0");
     request->send(response);
   });
 }
