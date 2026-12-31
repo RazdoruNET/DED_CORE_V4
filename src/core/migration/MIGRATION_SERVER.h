@@ -159,14 +159,23 @@ void migrationDownloadAndStage(const String &url, const String &expectedMd5,
   }
 
   http.setTimeout(30000);
+  unsigned long getStartedAt = millis();
   int code = http.GET();
 
   if (code <= 0) {
+    char sslError[128] = {0};
+    client.lastError(sslError, sizeof(sslError));
+    Serial.printf("Migration: GET failed in %lu ms, code=%d, tls=%s, heap=%u/%u\n",
+                  millis() - getStartedAt, code, sslError,
+                  ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     migrationError = "сервис недоступен при загрузке: " + httpTransportErrorText(code) +
                      " (код " + String(code) + ")";
     http.end();
     return;
   }
+
+  Serial.printf("Migration: GET ok in %lu ms, code=%d, size=%d\n",
+                millis() - getStartedAt, code, http.getSize());
 
   if (code != HTTP_CODE_OK) {
     migrationError = "сервис не отдал прошивку (код " + String(code) + ")";
@@ -260,16 +269,11 @@ void migrationTask(void *parameter) {
   size_t expectedSize = (size_t)target[3].toInt();
   delete[] target;
 
-  // Задача работает на ядре 1, но стирание будущего слота (~1.5 МБ) и запись во флеш
-  // идут с выключенным кэшем и останавливают оба ядра: сторожевой таймер любого из них
-  // принимает это за зависание и перезагружает блок прямо посреди стирания. Поэтому
-  // снимаем оба таймера — так же, как OTA-путь делает disableCore0WDT(). Заодно это
-  // закрывает рукопожатие TLS, которое тоже считает криптографию несколько секунд.
-  disableCore0WDT();
-  disableCore1WDT();
+  // Сторожевые таймеры не снимаем: после долгой операции их повторное включение
+  // оставляло таймер просроченным, и блок падал с task_wdt уже после ошибки загрузки.
+  // Вместо этого стирание слота идёт короткими блоками с паузой (PARTITION_MIGRATION.h),
+  // а сетевые ожидания сами уступают процессор IDLE-задачам.
   migrationDownloadAndStage(url, expectedMd5, expectedSha256, expectedSize);
-  enableCore1WDT();
-  enableCore0WDT();
 
   // Сюда доходим только при ошибке: при успехе устройство уже перезагружается.
   Serial.print("Migration failed: ");
@@ -332,6 +336,8 @@ void resetMigrationStartThrottle() {
 }
 
 void maybeStartMigrationFromService() {
+  static unsigned long wifiConnectedSince = 0;
+
   if (migrationInProgress() || !partitionMigrationNeeded()) {
     return;
   }
@@ -341,8 +347,9 @@ void maybeStartMigrationFromService() {
     return;
   }
 
-  // Переход — операция с записью во флеш, повторяем не чаще раза в минуту.
-  if (migrationStartAttemptAt != 0 && millis() - migrationStartAttemptAt < 60000) {
+  // Переход — операция с записью во флеш; после неудачной попытки пробуем снова
+  // не сразу, а через полминуты.
+  if (migrationStartAttemptAt != 0 && millis() - migrationStartAttemptAt < 30000) {
     return;
   }
 
@@ -362,8 +369,24 @@ void maybeStartMigrationFromService() {
   }
 
   if (WiFi.status() != WL_CONNECTED) {
+    wifiConnectedSince = 0;
+
     if (migrationStep != "Нет связи с домашней сетью — ждём подключения") {
       migrationStep = "Нет связи с домашней сетью — ждём подключения";
+    }
+    return;
+  }
+
+  if (wifiConnectedSince == 0) {
+    wifiConnectedSince = millis();
+  }
+
+  // Сразу после старта точки доступа и переключения канала STA нужно несколько секунд,
+  // чтобы сеть устоялась: иначе TLS-рукопожатие стартует поверх нестабильного канала
+  // и обрывается с connection lost (-5).
+  if (millis() - wifiConnectedSince < 5000) {
+    if (migrationStep != "Ждём стабильного подключения к сети") {
+      migrationStep = "Ждём стабильного подключения к сети";
     }
     return;
   }

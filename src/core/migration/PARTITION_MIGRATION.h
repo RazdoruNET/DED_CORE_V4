@@ -38,6 +38,10 @@
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_flash.h>
+#include <esp32/rom/spi_flash.h>
+
+extern "C" void spi_flash_disable_interrupts_caches_and_other_cpu(void);
+extern "C" void spi_flash_enable_interrupts_caches_and_other_cpu(void);
 
 extern Preferences preferences;
 
@@ -292,42 +296,88 @@ uint8_t migrationProgressPercent() {
 
 // --- Запись таблицы партиций ---
 
+// Стирает сектор таблицы партиций и пишет туда новые слова.
+//
+// Через esp_flash_* так сделать нельзя: IDF считает таблицу партиций защищённой
+// областью и при CONFIG_SPI_FLASH_DANGEROUS_WRITE_ABORTS просто вызывает abort().
+// Поэтому идём тем же путём, что и сам IDF внутри: отключаем кэш и второе ядро
+// и вызываем ROM-функции SPI-флеша. Код обязан лежать в IRAM — пока кэш выключен,
+// выбираться из флеша за инструкциями нельзя. Данные и буфер чтения — в DRAM.
+//
+// Возвращает 0 при успехе, 1 — сбой стирания, 2 — сбой записи, 3 — сбой чтения.
+IRAM_ATTR int rewritePartitionSectorRaw(uint32_t addr, uint32_t sector, const uint32_t *words,
+                                        uint32_t wordCount, uint32_t *readback) {
+  spi_flash_disable_interrupts_caches_and_other_cpu();
+
+  int rc = 0;
+  if (esp_rom_spiflash_unlock() != ESP_ROM_SPIFLASH_RESULT_OK) {
+    rc = 1;
+  }
+  if (rc == 0 && esp_rom_spiflash_erase_sector(sector) != ESP_ROM_SPIFLASH_RESULT_OK) {
+    rc = 1;
+  }
+  if (rc == 0 && esp_rom_spiflash_write(addr, words, (int32_t)(wordCount * 4)) != ESP_ROM_SPIFLASH_RESULT_OK) {
+    rc = 2;
+  }
+  if (rc == 0) {
+    esp_rom_spiflash_wait_idle(&g_rom_flashchip);
+    if (esp_rom_spiflash_read(addr, readback, (int32_t)(wordCount * 4)) != ESP_ROM_SPIFLASH_RESULT_OK) {
+      rc = 3;
+    }
+  }
+
+  spi_flash_enable_interrupts_caches_and_other_cpu();
+  return rc;
+}
+
+// Кладёт таблицу в сектор и сверяет её чтением обратно.
+// 0 — записано и совпало, иначе код ошибки (4 — не совпало).
+int writePartitionSector(const uint8_t *image, String &error) {
+  uint32_t words[PARTITION_TABLE_SIZE / 4] = {};
+  memcpy(words, image, PARTITION_TABLE_SIZE);
+
+  uint32_t readback[PARTITION_TABLE_SIZE / 4] = {};
+  int rc = rewritePartitionSectorRaw(PARTITION_TABLE_ADDR, PARTITION_TABLE_SECTOR >> 12,
+                                     words, PARTITION_TABLE_SIZE / 4, readback);
+  if (rc != 0) {
+    error = "не удалось записать сектор таблицы";
+    return rc;
+  }
+
+  if (memcmp(words, readback, PARTITION_TABLE_SIZE) != 0) {
+    error = "таблица не совпала при проверке";
+    return 4;
+  }
+
+  return 0;
+}
+
 bool writePartitionTable(String &error) {
   PartitionTableImage table = {};
   buildPartitionTable(table);
 
-  uint8_t original[4096] = {};
+  uint8_t original[PARTITION_TABLE_SIZE] = {};
   if (esp_flash_read(NULL, original, PARTITION_TABLE_ADDR, sizeof(original)) != ESP_OK) {
     error = "не удалось прочитать текущую таблицу";
     return false;
   }
 
-  if (esp_flash_erase_region(NULL, PARTITION_TABLE_SECTOR, 4096) != ESP_OK) {
-    error = "не удалось стереть сектор таблицы";
-    return false;
+  if (writePartitionSector((const uint8_t *)&table, error) == 0) {
+    setMigrationState(MIGRATION_STATE_TABLE_WRITTEN);
+    Serial.println("Migration: partition table written and verified");
+    return true;
   }
 
-  if (esp_flash_write(NULL, &table, PARTITION_TABLE_ADDR, sizeof(table)) != ESP_OK) {
-    // Не получилось записать — возвращаем заводскую таблицу на место.
-    esp_flash_write(NULL, original, PARTITION_TABLE_ADDR, sizeof(original));
-    error = "не удалось записать таблицу";
-    return false;
+  // Не получилось — возвращаем заводскую таблицу на место.
+  Serial.print("Migration: table write failed (");
+  Serial.print(error);
+  Serial.println("), restoring factory table");
+  String restoreError;
+  if (writePartitionSector(original, restoreError) != 0) {
+    Serial.print("Migration: cannot restore factory table: ");
+    Serial.println(restoreError);
   }
-
-  // Читаем обратно и сверяем: без этого нельзя считать шаг выполненным.
-  uint8_t verify[sizeof(table)] = {};
-  if (esp_flash_read(NULL, verify, PARTITION_TABLE_ADDR, sizeof(verify)) != ESP_OK ||
-      memcmp(verify, &table, sizeof(table)) != 0) {
-    Serial.println("Migration: table readback mismatch, restoring factory table");
-    esp_flash_erase_region(NULL, PARTITION_TABLE_SECTOR, 4096);
-    esp_flash_write(NULL, original, PARTITION_TABLE_ADDR, sizeof(original));
-    error = "таблица не совпала при проверке, восстановлена заводская";
-    return false;
-  }
-
-  setMigrationState(MIGRATION_STATE_TABLE_WRITTEN);
-  Serial.println("Migration: partition table written and verified");
-  return true;
+  return false;
 }
 
 // --- Переключение загрузки на новый слот (после перезагрузки с новой таблицей) ---
