@@ -8,16 +8,16 @@
     "start": "ng serve --configuration development"
   },
   "dependencies": {
-    "@angular/common": "20.3.35",
-    "@angular/compiler": "20.3.35",
-    "@angular/core": "20.3.35",
-    "@angular/platform-browser": "20.3.35",
+    "@angular/common": "20.3.36",
+    "@angular/compiler": "20.3.36",
+    "@angular/core": "20.3.36",
+    "@angular/platform-browser": "20.3.36",
     "tslib": "^2.3.0"
   },
   "devDependencies": {
-    "@angular/build": "20.3.40",
-    "@angular/cli": "20.3.42",
-    "@angular/compiler-cli": "20.3.35",
+    "@angular/build": "20.3.43",
+    "@angular/cli": "20.3.43",
+    "@angular/compiler-cli": "20.3.36",
     "typescript": "~5.9.3"
   }
 }
